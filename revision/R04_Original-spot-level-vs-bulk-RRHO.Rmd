@@ -1,0 +1,717 @@
+---
+title: "R04_Original-spot-level-vs-bulk-RRHO"
+output: html_notebook
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r}
+# R04 — Step 1: Original cross-regional correlations
+
+r04_dir <- file.path(revision_dir, "R04_RRHO")
+dir.create(r04_dir, showWarnings = FALSE)
+
+top5 <- c("dSTRr", "NAS", "dSTRc", "PIRc", "S1c")
+
+# Reconstruct original gene universe
+gene_universe <- deg_table_all %>%
+  dplyr::filter(region %in% top5) %>%
+  dplyr::mutate(expressed = pmax(pct.1, pct.2) >= 0.10) %>%
+  dplyr::group_by(gene) %>%
+  dplyr::summarise(
+    n_regions = sum(expressed),
+    .groups = "drop"
+  ) %>%
+  dplyr::filter(n_regions >= 2) %>%
+  dplyr::pull(gene)
+
+# Construct original fold-change matrix
+fc_data <- deg_table_all %>%
+  dplyr::filter(
+    region %in% top5,
+    gene %in% gene_universe
+  ) %>%
+  dplyr::select(gene, region, avg_log2FC) %>%
+  tidyr::pivot_wider(
+    names_from = region,
+    values_from = avg_log2FC
+  )
+
+fc_matrix <- as.matrix(fc_data[, top5])
+rownames(fc_matrix) <- fc_data$gene
+
+# Original Spearman correlations
+original_cor <- cor(
+  fc_matrix,
+  method = "spearman",
+  use = "pairwise.complete.obs"
+)
+
+cat("Genes in common universe:", length(gene_universe), "\n")
+print(round(original_cor, 3))
+```
+
+```{r}
+# R04 — Step 2: Pseudobulk Spearman correlations
+
+pb_fc_matrix <- matrix(
+  NA_real_,
+  nrow = nrow(fc_matrix),
+  ncol = ncol(fc_matrix),
+  dimnames = dimnames(fc_matrix)
+)
+
+for (r in top5) {
+  x <- pb_results[[r]]
+  pb_fc_matrix[, r] <- x$logFC[
+    match(rownames(fc_matrix), x$gene)
+  ]
+}
+
+pb_cor <- cor(
+  pb_fc_matrix,
+  method = "spearman",
+  use = "pairwise.complete.obs"
+)
+
+cat("Original spot-level Spearman:\n")
+print(round(original_cor, 3))
+
+cat("\nPseudobulk Spearman:\n")
+print(round(pb_cor, 3))
+
+cat("\nDifference (pseudobulk - original):\n")
+print(round(pb_cor - original_cor, 3))
+```
+
+```{r}
+# R04 — Step 3: Original vs pseudobulk-validated Jaccard
+
+pb_fc <- dplyr::bind_rows(pb_results)
+
+jaccard_genes <- degs_sig_fc %>%
+  dplyr::filter(region %in% top5) %>%
+  dplyr::left_join(
+    pb_fc %>% dplyr::select(region, gene, pb_logFC = logFC),
+    by = c("region", "gene")
+  ) %>%
+  dplyr::mutate(
+    gene_direction = paste0(gene, "_",
+                            ifelse(avg_log2FC > 0, "up", "down")),
+    pb_concordant = !is.na(pb_logFC) &
+      sign(avg_log2FC) == sign(pb_logFC)
+  )
+
+original_sets <- setNames(
+  lapply(top5, function(r)
+    jaccard_genes$gene_direction[jaccard_genes$region == r]),
+  top5
+)
+
+validated_sets <- setNames(
+  lapply(top5, function(r)
+    jaccard_genes$gene_direction[
+      jaccard_genes$region == r &
+      jaccard_genes$pb_concordant
+    ]),
+  top5
+)
+
+calc_jaccard <- function(sets) {
+  sapply(top5, function(a) {
+    sapply(top5, function(b) {
+      x <- sets[[a]]
+      y <- sets[[b]]
+      u <- union(x, y)
+      if (length(u) == 0) return(NA_real_)
+      length(intersect(x, y)) / length(u)
+    })
+  })
+}
+
+jaccard_original <- calc_jaccard(original_sets)
+jaccard_validated <- calc_jaccard(validated_sets)
+
+cat("Original Jaccard:\n")
+print(round(jaccard_original, 3))
+
+cat("\nPseudobulk-validated Jaccard:\n")
+print(round(jaccard_validated, 3))
+
+cat("\nDifference:\n")
+print(round(jaccard_validated - jaccard_original, 3))
+```
+
+```{r}
+# R04 — Step 4: Animal-level consistency of shared DEGs
+
+animal_both <- setNames(
+  lapply(top5, function(r) {
+    x <- animal_deg[animal_deg$region == r, ]
+    setNames(
+      x$SNI1_consistent & x$SNI2_consistent,
+      x$gene
+    )
+  }),
+  top5
+)
+
+shared_consistency <- dplyr::bind_rows(
+  lapply(combn(top5, 2, simplify = FALSE), function(p) {
+
+    shared <- intersect(original_sets[[p[1]]], original_sets[[p[2]]])
+    genes <- sub("_(up|down)$", "", shared)
+
+    a <- animal_both[[p[1]]][genes]
+    b <- animal_both[[p[2]]][genes]
+
+    retained <- !is.na(a) & !is.na(b) & a & b
+
+    data.frame(
+      region1 = p[1],
+      region2 = p[2],
+      original_shared = length(shared),
+      animal_consistent = sum(retained),
+      pct_consistent = round(
+        100 * sum(retained) / length(shared), 1
+      )
+    )
+  })
+)
+
+print(as.data.frame(shared_consistency), row.names = FALSE)
+```
+
+```{r}
+# R04 — Step 5: Save correlation and overlap results
+
+write.csv(original_cor,
+          file.path(r04_dir, "R04_Spearman_original.csv"))
+
+write.csv(pb_cor,
+          file.path(r04_dir, "R04_Spearman_pseudobulk.csv"))
+
+write.csv(jaccard_original,
+          file.path(r04_dir, "R04_Jaccard_original.csv"))
+
+write.csv(jaccard_validated,
+          file.path(r04_dir, "R04_Jaccard_pseudobulk_validated.csv"))
+
+write.csv(shared_consistency,
+          file.path(r04_dir, "R04_shared_DEG_animal_consistency.csv"),
+          row.names = FALSE)
+
+saveRDS(
+  list(
+    original_cor = original_cor,
+    pb_cor = pb_cor,
+    jaccard_original = jaccard_original,
+    jaccard_validated = jaccard_validated,
+    shared_consistency = shared_consistency
+  ),
+  file.path(r04_dir, "R04_cross_regional_results.rds")
+)
+
+cat("R04 cross-regional analyses saved.\n")
+```
+
+```{r}
+# R04 — Step 6: Original RRHO ranking
+
+rrho_data <- deg_table_all %>%
+  dplyr::filter(region %in% top5) %>%
+  dplyr::group_by(gene, region) %>%
+  dplyr::arrange(is.na(p_val), p_val, .by_group = TRUE) %>%
+  dplyr::slice_head(n = 1) %>%
+  dplyr::ungroup() %>%
+  dplyr::mutate(
+    expressed = pmax(pct.1, pct.2) >= 0.10
+  )
+
+rrho_genes <- rrho_data %>%
+  dplyr::group_by(gene) %>%
+  dplyr::filter(
+    dplyr::n_distinct(region) == 5,
+    sum(expressed, na.rm = TRUE) >= 2,
+    all(is.finite(avg_log2FC))
+  ) %>%
+  dplyr::ungroup() %>%
+  dplyr::pull(gene) %>%
+  unique()
+
+positive_p <- rrho_data$p_val[
+  is.finite(rrho_data$p_val) & rrho_data$p_val > 0
+]
+p_floor <- max(min(positive_p) / 10, 1e-300)
+
+rrho_score_table <- rrho_data %>%
+  dplyr::filter(gene %in% rrho_genes) %>%
+  dplyr::mutate(
+    p_safe = dplyr::case_when(
+      is.na(p_val) ~ 1,
+      p_val <= 0 ~ p_floor,
+      p_val > 1 ~ 1,
+      TRUE ~ p_val
+    ),
+    score = sign(avg_log2FC) * -log10(p_safe)
+  ) %>%
+  dplyr::select(gene, region, score) %>%
+  tidyr::pivot_wider(names_from = region, values_from = score)
+
+cat("RRHO genes:", nrow(rrho_score_table), "\n")
+cat("Original correlation universe:", length(gene_universe), "\n")
+cat("Missing scores:", sum(!is.finite(as.matrix(
+  rrho_score_table[, top5]
+))), "\n")
+```
+
+```{r}
+# R04 — Step 7: Load original RRHO objects
+
+rrho_old_dir <- dirname(file.choose())
+
+rrho_files <- list.files(
+  rrho_old_dir,
+  pattern = "_RedRibbon_object\\.rds$",
+  full.names = TRUE
+)
+
+stopifnot(length(rrho_files) == 10)
+
+rrho_original <- setNames(
+  lapply(rrho_files, readRDS),
+  sub("_RedRibbon_object\\.rds$", "", basename(rrho_files))
+)
+
+
+```
+
+```{r}
+# R04 — Step 8: Verify all original RRHO results
+
+rrho_summary <- dplyr::bind_rows(
+  lapply(names(rrho_original), function(pair) {
+    q <- rrho_original[[pair]]$quadrants
+
+    data.frame(
+      pair = pair,
+      quadrant = c("upup", "downdown"),
+      log_pvalue = sapply(c("upup", "downdown"),
+                          function(x) if (!is.null(q[[x]])) q[[x]]$log_pvalue else NA_real_),
+      log_padj = sapply(c("upup", "downdown"),
+                        function(x) if (!is.null(q[[x]])) q[[x]]$log_padj else NA_real_)
+    )
+  })
+)
+
+print(as.data.frame(rrho_summary), row.names = FALSE)
+```
+
+```{r}
+# R04 — Step 9: Extract original RRHO leading-edge genes
+
+rrho_leading <- dplyr::bind_rows(
+  lapply(names(rrho_original), function(pair) {
+
+    obj <- rrho_original[[pair]]
+    regions <- strsplit(pair, "_vs_", fixed = TRUE)[[1]]
+
+    dplyr::bind_rows(
+      lapply(c("upup", "downdown"), function(q) {
+
+        pos <- obj$quadrants[[q]]$positions
+        pos <- unique(pos[pos >= 1 & pos <= nrow(obj$input)])
+
+        data.frame(
+          pair = pair,
+          region1 = regions[1],
+          region2 = regions[2],
+          quadrant = q,
+          gene = obj$input$id[pos]
+        )
+      })
+    )
+  })
+)
+
+write.csv(
+  rrho_leading,
+  file.path(r04_dir, "R04_original_RRHO_leading_edge_genes.csv"),
+  row.names = FALSE
+)
+
+cat("Total leading-edge gene entries:", nrow(rrho_leading), "\n")
+print(as.data.frame(
+  dplyr::count(rrho_leading, pair, quadrant)
+), row.names = FALSE)
+```
+
+```{r}
+# R04 — Step 10: RRHO leading-edge animal consistency
+
+expr1 <- go_expression %>%
+  dplyr::rename(region1 = region) %>%
+  dplyr::rename_with(~ paste0(.x, "_a"),
+                     c(sham1, sham2, SNI1, SNI2))
+
+expr2 <- go_expression %>%
+  dplyr::rename(region2 = region) %>%
+  dplyr::rename_with(~ paste0(.x, "_b"),
+                     c(sham1, sham2, SNI1, SNI2))
+
+rrho_animal <- rrho_leading %>%
+  dplyr::left_join(expr1, by = c("region1", "gene")) %>%
+  dplyr::left_join(expr2, by = c("region2", "gene")) %>%
+  dplyr::mutate(
+    expected = ifelse(quadrant == "upup", 1, -1),
+    tested = !is.na(SNI1_a) & !is.na(SNI1_b),
+    consistent =
+      expected * (SNI1_a - (sham1_a + sham2_a)/2) > 0 &
+      expected * (SNI2_a - (sham1_a + sham2_a)/2) > 0 &
+      expected * (SNI1_b - (sham1_b + sham2_b)/2) > 0 &
+      expected * (SNI2_b - (sham1_b + sham2_b)/2) > 0
+  )
+
+rrho_animal_summary <- rrho_animal %>%
+  dplyr::group_by(pair, quadrant) %>%
+  dplyr::summarise(
+    n_original = dplyr::n(),
+    n_tested = sum(tested),
+    n_consistent = sum(consistent, na.rm = TRUE),
+    pct_consistent = round(100 * n_consistent / n_tested, 1),
+    .groups = "drop"
+  )
+
+print(as.data.frame(rrho_animal_summary), row.names = FALSE)
+```
+
+```{r}
+# R04 — Step 11: Save original RRHO and animal-level results
+
+write.csv(
+  rrho_summary,
+  file.path(r04_dir, "R04_original_RRHO_statistics.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  rrho_animal_summary,
+  file.path(r04_dir, "R04_RRHO_animal_consistency.csv"),
+  row.names = FALSE
+)
+
+saveRDS(
+  rrho_animal,
+  file.path(r04_dir, "R04_RRHO_gene_level_consistency.rds")
+)
+
+saveRDS(
+  rrho_original,
+  file.path(r04_dir, "R04_original_RRHO_objects.rds")
+)
+
+cat("R04 results saved.\n")
+```
+
+```{r}
+# R04 — Step 12: Prepare matched pseudobulk RRHO rankings
+
+rrho_regions <- c("dSTRr", "NAS", "PIRc", "dSTRc", "S1c")
+
+# Fixed gene universe shared by original and pseudobulk analyses
+pb_rrho_genes <- Reduce(
+  intersect,
+  c(
+    list(rrho_score_table$gene),
+    lapply(rrho_regions, function(r) pb_results[[r]]$gene)
+  )
+)
+
+pb_rrho_genes <- rrho_score_table$gene[
+  rrho_score_table$gene %in% pb_rrho_genes
+]
+
+# Pseudobulk RRHO scores
+pb_rrho_scores <- dplyr::bind_rows(
+  lapply(rrho_regions, function(r) {
+    x <- pb_results[[r]]
+    data.frame(
+      gene = x$gene,
+      region = r,
+      score = sign(x$logFC) * -log10(pmax(x$PValue, 1e-300))
+    )
+  })
+) %>%
+  dplyr::filter(gene %in% pb_rrho_genes) %>%
+  tidyr::pivot_wider(names_from = region, values_from = score) %>%
+  dplyr::slice(match(pb_rrho_genes, gene))
+
+# Original scores restricted to the identical gene universe
+original_rrho_matched <- rrho_score_table[
+  match(pb_rrho_genes, rrho_score_table$gene),
+  c("gene", rrho_regions)
+]
+
+cat("Original RRHO genes:", nrow(rrho_score_table), "\n")
+cat("Matched RRHO genes:", length(pb_rrho_genes), "\n")
+cat("Missing pseudobulk scores:",
+    sum(!is.finite(as.matrix(pb_rrho_scores[, rrho_regions]))), "\n")
+```
+
+```{r}
+# R04 — Step 13: Matched RRHO comparison (dSTRr–NAS)
+
+rrho_matched <- list()
+
+for (method in c("spot", "pseudobulk")) {
+
+  x <- if (method == "spot") original_rrho_matched else pb_rrho_scores
+
+  input <- data.frame(
+    id = x$gene,
+    a = x$dSTRr,
+    b = x$NAS
+  )
+
+  set.seed(27072027L)
+
+  rr <- RedRibbon::RedRibbon(
+    input,
+    enrichment_mode = "hyper-two-tailed"
+  )
+
+  q <- RedRibbon::quadrants(
+    rr,
+    algorithm = "ea",
+    permutation = TRUE,
+    whole = FALSE
+  )
+
+  rrho_matched[[method]] <- list(
+    input = input,
+    rrho = rr,
+    quadrants = q
+  )
+}
+
+# Compare concordant quadrants
+rrho_matched_summary <- dplyr::bind_rows(
+  lapply(names(rrho_matched), function(method) {
+    q <- rrho_matched[[method]]$quadrants
+
+    data.frame(
+      method = method,
+      quadrant = c("upup", "downdown"),
+      log_pvalue = sapply(c("upup", "downdown"),
+                          function(k) q[[k]]$log_pvalue),
+      log_padj = sapply(c("upup", "downdown"),
+                        function(k) q[[k]]$log_padj),
+      direction = sapply(c("upup", "downdown"),
+                         function(k) q[[k]]$direction)
+    )
+  })
+)
+
+print(as.data.frame(rrho_matched_summary), row.names = FALSE)
+
+saveRDS(
+  rrho_matched,
+  file.path(r04_dir, "R04_matched_RRHO_dSTRr_NAS.rds")
+)
+```
+
+```{r}
+# R04 — Step 14: Matched spot-level vs pseudobulk RRHO
+
+rrho_pairs <- combn(rrho_regions, 2, simplify = FALSE)
+rrho_matched_all <- list(dSTRr_vs_NAS = rrho_matched)
+
+results <- list(
+  data.frame(pair = "dSTRr_vs_NAS", rrho_matched_summary)
+)
+
+for (i in 2:length(rrho_pairs)) {
+
+  a <- rrho_pairs[[i]][1]
+  b <- rrho_pairs[[i]][2]
+  pair <- paste(a, b, sep = "_vs_")
+
+  rrho_matched_all[[pair]] <- list()
+
+  for (method in c("spot", "pseudobulk")) {
+
+    x <- if (method == "spot") original_rrho_matched else pb_rrho_scores
+
+    input <- data.frame(id = x$gene, a = x[[a]], b = x[[b]])
+
+    set.seed(27072026L + i)
+
+    rr <- RedRibbon::RedRibbon(
+      input, enrichment_mode = "hyper-two-tailed"
+    )
+
+    q <- RedRibbon::quadrants(
+      rr, algorithm = "ea",
+      permutation = TRUE, whole = FALSE
+    )
+
+    rrho_matched_all[[pair]][[method]] <- list(
+      input = input, rrho = rr, quadrants = q
+    )
+
+    results[[length(results) + 1]] <- data.frame(
+      pair = pair,
+      method = method,
+      quadrant = c("upup", "downdown"),
+      log_pvalue = sapply(c("upup", "downdown"),
+                          function(k) if (is.null(q[[k]])) NA_real_ else q[[k]]$log_pvalue),
+      log_padj = sapply(c("upup", "downdown"),
+                        function(k) if (is.null(q[[k]])) NA_real_ else q[[k]]$log_padj),
+      direction = sapply(c("upup", "downdown"),
+                         function(k) if (is.null(q[[k]])) NA_real_ else q[[k]]$direction)
+    )
+  }
+
+  cat("Completed:", pair, "\n")
+}
+
+rrho_comparison <- dplyr::bind_rows(results)
+
+write.csv(rrho_comparison,
+          file.path(r04_dir, "R04_matched_RRHO_comparison.csv"),
+          row.names = FALSE)
+
+saveRDS(rrho_matched_all,
+        file.path(r04_dir, "R04_matched_RRHO_all_pairs.rds"))
+
+print(as.data.frame(rrho_comparison), row.names = FALSE)
+```
+
+```{r}
+# R04 — Step 15: Original vs pseudobulk leading-edge overlap
+
+rrho_overlap <- dplyr::bind_rows(
+  lapply(names(rrho_matched_all), function(pair) {
+
+    x <- rrho_matched_all[[pair]]
+
+    dplyr::bind_rows(
+      lapply(c("upup", "downdown"), function(q) {
+
+        genes <- lapply(c("spot", "pseudobulk"), function(m) {
+          obj <- x[[m]]
+          unique(obj$input$id[obj$quadrants[[q]]$positions])
+        })
+
+        data.frame(
+          pair = pair,
+          quadrant = q,
+          n_spot = length(genes[[1]]),
+          n_pseudobulk = length(genes[[2]]),
+          n_shared = length(intersect(genes[[1]], genes[[2]])),
+          jaccard = round(
+            length(intersect(genes[[1]], genes[[2]])) /
+            length(union(genes[[1]], genes[[2]])), 3
+          )
+        )
+      })
+    )
+  })
+)
+
+print(as.data.frame(rrho_overlap), row.names = FALSE)
+```
+
+```{r}
+# R04 — Step 16: Original RRHO gene retention
+
+rrho_overlap$pct_original_retained <- round(
+  100 * rrho_overlap$n_shared / rrho_overlap$n_spot, 1
+)
+
+rrho_overlap$pct_pseudobulk_from_original <- round(
+  100 * rrho_overlap$n_shared / rrho_overlap$n_pseudobulk, 1
+)
+
+print(
+  as.data.frame(
+    rrho_overlap[, c(
+      "pair", "quadrant", "jaccard",
+      "pct_original_retained",
+      "pct_pseudobulk_from_original"
+    )]
+  ),
+  row.names = FALSE
+)
+
+write.csv(
+  rrho_overlap,
+  file.path(r04_dir, "R04_RRHO_leading_edge_overlap.csv"),
+  row.names = FALSE
+)
+```
+
+```{r}
+# R04 — Step 17: Leading-edge overlap relative to random expectation
+
+rrho_overlap$expected_shared <- with(
+  rrho_overlap,
+  n_spot * n_pseudobulk / length(pb_rrho_genes)
+)
+
+rrho_overlap$overlap_enrichment <- with(
+  rrho_overlap,
+  round(n_shared / expected_shared, 2)
+)
+
+print(
+  as.data.frame(
+    rrho_overlap[, c(
+      "pair", "quadrant", "n_shared",
+      "expected_shared", "overlap_enrichment"
+    )]
+  ),
+  row.names = FALSE
+)
+
+write.csv(
+  rrho_overlap,
+  file.path(r04_dir, "R04_RRHO_leading_edge_overlap.csv"),
+  row.names = FALSE
+)
+```
+
+```{r}
+# R04 — Step 18: Final RRHO comparison table
+
+rrho_stats <- rrho_comparison %>%
+  dplyr::select(pair, quadrant, method, log_padj) %>%
+  tidyr::pivot_wider(
+    names_from = method,
+    values_from = log_padj,
+    names_prefix = "minus_ln_padj_"
+  )
+
+rrho_final <- rrho_overlap %>%
+  dplyr::left_join(
+    rrho_stats,
+    by = c("pair", "quadrant")
+  ) %>%
+  dplyr::select(
+    pair, quadrant,
+    minus_ln_padj_spot,
+    minus_ln_padj_pseudobulk,
+    n_spot, n_pseudobulk, n_shared,
+    jaccard, pct_original_retained,
+    overlap_enrichment
+  )
+
+write.csv(
+  rrho_final,
+  file.path(r04_dir, "R04_RRHO_final_comparison.csv"),
+  row.names = FALSE
+)
+
+cat("Saved", nrow(rrho_final), "RRHO comparisons.\n")
+```
+

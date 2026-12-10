@@ -1,0 +1,215 @@
+---
+title: "R00_Data-integrity"
+output: html_notebook
+editor_options: 
+  chunk_output_type: console
+---
+
+
+```{r}
+# ============================================================
+# R00 — DATA INTEGRITY AND REPRODUCIBILITY
+# Step 1: Project initialization and source inspection
+# ============================================================
+
+library(Seurat)
+
+# Project directories
+revision_dir <- "/home/kk/Desktop/sni_spatial/REVISION R1 261124"
+r00_dir <- file.path(revision_dir, "R00_Data-Integrity")
+
+stopifnot(dir.exists(r00_dir))
+
+# Original source file
+source_file <- "/home/kk/Desktop/sni_spatial/Visium_Pain_clean.RData"
+stopifnot(file.exists(source_file))
+
+# Record source-file checksum
+source_md5 <- unname(tools::md5sum(source_file))
+
+# Load without modifying the original object
+source_env <- new.env()
+loaded_objects <- load(source_file, envir = source_env)
+
+stopifnot("experiment" %in% loaded_objects)
+experiment <- source_env$experiment
+
+# Initial inspection
+cat("Working directory:", getwd(), "\n")
+cat("Revision directory:", revision_dir, "\n")
+cat("Source MD5:", source_md5, "\n\n")
+
+cat("Object class:", class(experiment), "\n")
+cat("Genes:", nrow(experiment), "\n")
+cat("Spots:", ncol(experiment), "\n\n")
+
+cat("Spatial images / samples:\n")
+print(Images(experiment))
+
+cat("\nMetadata columns:\n")
+print(colnames(experiment@meta.data))
+```
+
+```{r}
+# R00 — Step 2: Sample and annotation integrity
+
+spot_ids <- colnames(experiment)
+meta <- experiment@meta.data
+
+# Verify metadata alignment
+stopifnot(identical(rownames(meta), spot_ids))
+
+# Reconstruct sample identity from spatial images
+spot_to_sample <- setNames(
+  rep(NA_character_, length(spot_ids)),
+  spot_ids
+)
+
+for (s in Images(experiment)) {
+
+  ids <- Cells(experiment[[s]])
+
+  stopifnot(
+    !anyDuplicated(ids),
+    all(ids %in% spot_ids),
+    all(is.na(spot_to_sample[ids]))
+  )
+
+  spot_to_sample[ids] <- s
+}
+
+stopifnot(!anyNA(spot_to_sample))
+
+meta$sample <- unname(spot_to_sample[rownames(meta)])
+
+# Sample-level checks
+cat("Spots per sample:\n")
+print(table(meta$sample))
+
+for (field in c("orig.ident", "condition", "batch")) {
+  cat("\nSample vs", field, ":\n")
+  print(table(meta$sample, meta[[field]], useNA = "ifany"))
+}
+
+# Anatomical annotations
+cat("\nNumber of anatomical regions:",
+    length(unique(meta$labels)), "\n")
+
+cat("Missing anatomical labels:",
+    sum(is.na(meta$labels)), "\n")
+
+cat("\nSpots per anatomical region:\n")
+print(sort(table(meta$labels), decreasing = TRUE))
+```
+
+```{r}
+# R00 — Step 3: Raw-count integrity
+
+library(Matrix)
+
+counts <- SeuratObject::GetAssayData(
+  experiment,
+  assay = "Spatial",
+  layer = "counts"
+)
+
+# Verify gene and spot identities
+stopifnot(
+  identical(colnames(counts), rownames(meta)),
+  !anyDuplicated(rownames(counts)),
+  !anyDuplicated(colnames(counts))
+)
+
+# Recalculate QC metrics directly from raw counts
+raw_umi <- Matrix::colSums(counts)
+raw_genes <- Matrix::colSums(counts > 0)
+
+cat("Raw count matrix:", dim(counts), "\n")
+
+cat("UMI counts match metadata:",
+    all(raw_umi == meta$nCount_Spatial), "\n")
+
+cat("Detected genes match metadata:",
+    all(raw_genes == meta$nFeature_Spatial), "\n")
+
+# Anatomical coverage across biological replicates
+coverage <- table(meta$labels, meta$sample)
+
+cat("\nRegions represented in all four animals:",
+    sum(rowSums(coverage > 0) == 4), "\n")
+
+cat("\nRegions with incomplete coverage:\n")
+print(coverage[rowSums(coverage > 0) < 4, , drop = FALSE])
+```
+
+```{r}
+# R00 — Step 4: Sample-level QC and regional coverage
+
+sample_qc <- do.call(
+  rbind,
+  lapply(split(seq_len(nrow(meta)), meta$sample), function(i) {
+    data.frame(
+      spots = length(i),
+      median_UMI = median(raw_umi[i]),
+      median_genes = median(raw_genes[i]),
+      mean_UMI = round(mean(raw_umi[i]), 1),
+      mean_genes = round(mean(raw_genes[i]), 1)
+    )
+  })
+)
+
+cat("Sample-level QC:\n")
+print(sample_qc)
+
+cat("\nCoverage of principal regions:\n")
+print(coverage[
+  c("dSTRr", "NAS", "dSTRc", "PIRc", "S1c"),
+  , drop = FALSE
+])
+```
+
+```{r}
+# R00 — Step 5: Final internal integrity checks
+
+stopifnot(
+  inherits(counts, "sparseMatrix"),
+  all(is.finite(counts@x)),
+  all(counts@x >= 0),
+  all(counts@x == round(counts@x)),
+  sum(raw_umi) == sum(counts@x)
+)
+
+# Save QC summaries
+write.csv(
+  data.frame(sample = rownames(sample_qc), sample_qc,
+             row.names = NULL),
+  file.path(r00_dir, "R00_sample_QC.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  as.data.frame.matrix(coverage),
+  file.path(r00_dir, "R00_region_coverage.csv")
+)
+
+# Save reproducibility information
+saveRDS(
+  list(
+    source_file = normalizePath(source_file),
+    source_md5 = source_md5,
+    genes = nrow(counts),
+    spots = ncol(counts),
+    total_UMIs = sum(raw_umi),
+    samples = table(meta$sample),
+    regions = length(unique(meta$labels)),
+    sample_QC = sample_qc,
+    region_coverage = coverage,
+    session_info = sessionInfo()
+  ),
+  file.path(r00_dir, "R00_integrity_report.rds")
+)
+
+cat("R00 internal integrity checks: PASSED\n")
+cat("Total UMIs:", format(sum(raw_umi), big.mark = ","), "\n")
+```
+

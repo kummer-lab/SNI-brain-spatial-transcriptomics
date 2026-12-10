@@ -1,0 +1,610 @@
+---
+title: "R05_Original-PIRc-vs-conserved-PIRc"
+output: html_notebook
+editor_options: 
+  chunk_output_type: console
+---
+
+
+```{r}
+# R05 — Step 1: Define conserved PIRc ROIs
+
+r05_dir <- file.path(revision_dir, "R05_PIRc_ROI")
+dir.create(r05_dir, showWarnings = FALSE)
+
+# Manually selected, anatomically conserved PIRc spots
+# identified from the corresponding H&E sections.
+# Spot identifiers are embedded for reproducibility.
+
+roi_spots <- list(
+
+  sham1 = c(
+    "ACCGAGTCTCCTTATT-1_2",
+    "AGTACAGAAGCTTATA-1_2",
+    "CGGTTGGGCAGGGTCC-1_2",
+    "CTGCGACCTCGCCGAA-1_2",
+    "GAAGGGTCATTAAGAC-1_2",
+    "GCACGCCGATTCCCGC-1_2",
+    "GCGACGGTAGTCTCCT-1_2",
+    "GGAAAGGGAATTGAGC-1_2",
+    "GGAAGGACACCGTATA-1_2",
+    "GGATTAATCATGGACC-1_2",
+    "GTATCAAGGTACTTCC-1_2",
+    "TACACAGCCGTGGTGC-1_2",
+    "TGCCCGATAGTTAGAA-1_2",
+    "TGTAGCCAATTCCGTT-1_2"
+  ),
+
+  sham2 = c(
+    "ACAGGCACGGATCCTT-1_4",
+    "ACGACTCTAGGGCCGA-1_4",
+    "ACGGTACAGTTCAATG-1_4",
+    "ACTCCGGCCGACCACT-1_4",
+    "ACTCTGACCTAATAGA-1_4",
+    "AGGATATCCGACTGCA-1_4",
+    "ATCTACCATCTGCTCC-1_4",
+    "ATGTTGATTAGAGACT-1_4",
+    "CATAGAGGAGATACTA-1_4",
+    "CCCAAGTCATTACACT-1_4",
+    "CCCTACTTGAACAATG-1_4",
+    "CTGGTAAAGACTTACA-1_4",
+    "CTTCGATTGCGCAAGC-1_4",
+    "CTTGATGACCATCCAG-1_4",
+    "GACACTTCCAATTACC-1_4",
+    "GCAGCTGTCAACGCAT-1_4",
+    "GGATGGCTTGAAGTAT-1_4",
+    "GTGCCTGAGACCAAAC-1_4",
+    "GTGGCTGTTTCTGTTC-1_4",
+    "GTTTCTAGAGGCGCGG-1_4",
+    "TACAAGGGCTTCTTTA-1_4",
+    "TACACCTCTTCGAATC-1_4",
+    "TACTACGTGCAATGCG-1_4",
+    "TCATCCTCAGCTGCTT-1_4",
+    "TCGTTTACGCGACCCT-1_4",
+    "TCTCAAATCAATCGGG-1_4",
+    "TGCAACTACTGGTTGA-1_4"
+  ),
+
+  SNI1 = c(
+    "AGATGCAAGACGTGCA-1_1",
+    "AGCAACCGAAAGTAAT-1_1",
+    "ATACGGAACGTCGTTT-1_1",
+    "CACCAGTCAGCATGCA-1_1",
+    "CCCTATGTAGAGCAGA-1_1",
+    "CGCGCAAATGTCCAGA-1_1",
+    "CTCTCTAACTGCCTAG-1_1",
+    "GAAACATAGGAAACAG-1_1",
+    "GAAGCTCGGACCCGTC-1_1",
+    "GAGGCCCGACTCCGCA-1_1",
+    "GCTGAATCTTCCAATC-1_1",
+    "GGAACCTTGACTCTGC-1_1",
+    "GTATCTCAGTCTTGAC-1_1",
+    "TCGGTCCCGACAATAG-1_1",
+    "TGGACGCAATCCAGCC-1_1",
+    "TTAAGGCCCGTACTTT-1_1"
+  ),
+
+  SNI2 = c(
+    "ACTTGGGCTTTCGCCA-1_3",
+    "AGGCTTAAGTTGCACA-1_3",
+    "CATGATACGGTGAAAC-1_3",
+    "GACTTTCGAGCGGTTC-1_3",
+    "GCCCTAAGTGCAGGAT-1_3",
+    "GCTTTATTAAGTTACC-1_3",
+    "GTCCGTTAGAGGGCCT-1_3",
+    "TAGGATCTTAACCGCA-1_3",
+    "TAGTAGTTGCCGGACA-1_3",
+    "TCCTGCAGCCGCCAAT-1_3"
+  )
+)
+
+# Verify spot counts and anatomical assignments
+
+stopifnot(
+  identical(
+    as.integer(lengths(roi_spots)),
+    c(14L, 27L, 16L, 10L)
+  ),
+
+  !anyDuplicated(unlist(roi_spots, use.names = FALSE)),
+
+  all(vapply(names(roi_spots), function(s) {
+    all(roi_spots[[s]] %in% rownames(meta)[
+      meta$labels == "PIRc" & meta$sample == s
+    ])
+  }, logical(1)))
+)
+
+print(lengths(roi_spots))
+```
+
+```{r}
+# R05 — Step 2: Prepare conserved PIRc dataset
+
+roi_ids <- unlist(roi_spots, use.names = FALSE)
+
+stopifnot(
+  length(roi_ids) == 67,
+  !anyDuplicated(roi_ids),
+  all(roi_ids %in% colnames(counts))
+)
+
+pirc_roi_counts <- counts[, roi_ids, drop = FALSE]
+pirc_roi_meta <- meta[roi_ids, , drop = FALSE]
+
+cat("Genes:", nrow(pirc_roi_counts), "\n")
+cat("Spots:", ncol(pirc_roi_counts), "\n")
+print(table(pirc_roi_meta$sample, pirc_roi_meta$condition))
+
+saveRDS(
+  list(counts = pirc_roi_counts,
+       metadata = pirc_roi_meta,
+       spots = roi_spots),
+  file.path(r05_dir, "R05_conserved_PIRc_input.rds")
+)
+```
+
+```{r}
+# R05 — Step 3: Spot-level DEG analysis
+
+pirc_roi <- subset(experiment_deg, cells = roi_ids)
+Idents(pirc_roi) <- "condition"
+
+pirc_roi_deg <- Seurat::FindMarkers(
+  pirc_roi,
+  ident.1 = "SNI",
+  ident.2 = "sham",
+  assay = "Spatial",
+  slot = "data",
+  fc.slot = "data",
+  test.use = "wilcox",
+  min.pct = 0,
+  logfc.threshold = 0,
+  only.pos = FALSE
+)
+
+pirc_roi_deg$gene <- rownames(pirc_roi_deg)
+
+cat("Genes tested:", nrow(pirc_roi_deg), "\n")
+cat("Significant (adjusted P < 0.05):",
+    sum(pirc_roi_deg$p_val_adj < 0.05), "\n")
+cat("Significant with |log2FC| > 0.25:",
+    sum(pirc_roi_deg$p_val_adj < 0.05 &
+        abs(pirc_roi_deg$avg_log2FC) > 0.25), "\n")
+
+write.csv(
+  pirc_roi_deg,
+  file.path(r05_dir, "R05_conserved_PIRc_spot_DEG.csv"),
+  row.names = FALSE
+)
+```
+
+```{r}
+# R05 — Step 4: Animal-level pseudobulk DEG analysis
+
+samples <- c("sham1", "sham2", "SNI1", "SNI2")
+
+roi_pb_counts <- sapply(samples, function(s) {
+  Matrix::rowSums(pirc_roi_counts[
+    , pirc_roi_meta$sample == s, drop = FALSE
+  ])
+})
+
+group <- factor(c("sham", "sham", "SNI", "SNI"),
+                levels = c("sham", "SNI"))
+design <- model.matrix(~ group)
+
+y <- edgeR::DGEList(counts = roi_pb_counts, group = group)
+keep <- edgeR::filterByExpr(y, design = design)
+y <- y[keep, , keep.lib.sizes = FALSE]
+y <- edgeR::calcNormFactors(y)
+y <- edgeR::estimateDisp(y, design)
+
+fit <- edgeR::glmQLFit(y, design, robust = TRUE)
+test <- edgeR::glmQLFTest(fit, coef = 2)
+
+pirc_roi_pb_deg <- edgeR::topTags(test, n = Inf)$table
+pirc_roi_pb_deg$gene <- rownames(pirc_roi_pb_deg)
+
+cat("Genes tested:", nrow(pirc_roi_pb_deg), "\n")
+cat("FDR < 0.05:", sum(pirc_roi_pb_deg$FDR < 0.05), "\n")
+
+write.csv(
+  pirc_roi_pb_deg,
+  file.path(r05_dir, "R05_conserved_PIRc_pseudobulk_DEG.csv"),
+  row.names = FALSE
+)
+```
+
+```{r}
+# R05 — Step 5: Compare original PIRc DEGs with conserved ROI
+
+# Select original DEGs using the same criteria as R01
+original_pirc <- subset(
+  deg_table_all,
+  region == "PIRc" &
+    p_val_adj < 0.05 &
+    abs(avg_log2FC) > 0.25,
+  select = c(gene, avg_log2FC, p_val_adj)
+)
+
+# Match original DEGs to conserved ROI results
+pirc_fc_comparison <- merge(
+  original_pirc,
+  pirc_roi_deg[, c("gene", "avg_log2FC", "p_val_adj")],
+  by = "gene",
+  suffixes = c("_full", "_ROI")
+)
+
+# Directional consistency
+same_direction <- sign(pirc_fc_comparison$avg_log2FC_full) ==
+                  sign(pirc_fc_comparison$avg_log2FC_ROI)
+
+cat("Original significant DEGs:", nrow(pirc_fc_comparison), "\n")
+
+cat("Same fold-change direction:",
+    sum(same_direction),
+    "(", round(100 * mean(same_direction), 1), "%)\n")
+
+# Fold-change correlation
+cat("Spearman correlation of fold changes:",
+    round(cor(
+      pirc_fc_comparison$avg_log2FC_full,
+      pirc_fc_comparison$avg_log2FC_ROI,
+      method = "spearman"
+    ), 3), "\n")
+
+# Compare effect sizes
+cat("Median absolute log2FC (full):",
+    round(median(abs(pirc_fc_comparison$avg_log2FC_full)), 3), "\n")
+
+cat("Median absolute log2FC (ROI):",
+    round(median(abs(pirc_fc_comparison$avg_log2FC_ROI)), 3), "\n")
+
+# Identify significant genes in the conserved ROI
+cat("Significant ROI gene(s):\n")
+print(pirc_roi_deg$gene[pirc_roi_deg$p_val_adj < 0.05])
+
+# Save results
+write.csv(
+  pirc_fc_comparison,
+  file.path(r05_dir, "R05_PIRc_original_DEG_comparison.csv"),
+  row.names = FALSE
+)
+```
+
+```{r}
+# R05 — Step 6: Full PIRc vs conserved PIRc correlations
+
+# Spot-level: same 10,635 genes as original regional correlations
+genes_spot <- intersect(rownames(fc_matrix), pirc_roi_deg$gene)
+
+roi_spot_fc <- setNames(
+  pirc_roi_deg$avg_log2FC,
+  pirc_roi_deg$gene
+)
+
+spot_cor <- cor(
+  fc_matrix[genes_spot, "PIRc"],
+  roi_spot_fc[genes_spot],
+  method = "spearman"
+)
+
+# Pseudobulk: genes available in both analyses
+genes_pb <- intersect(
+  rownames(pb_fc_matrix),
+  pirc_roi_pb_deg$gene
+)
+
+roi_pb_fc <- setNames(
+  pirc_roi_pb_deg$logFC,
+  pirc_roi_pb_deg$gene
+)
+
+valid <- is.finite(pb_fc_matrix[genes_pb, "PIRc"]) &
+         is.finite(roi_pb_fc[genes_pb])
+
+genes_pb <- genes_pb[valid]
+
+pb_cor <- cor(
+  pb_fc_matrix[genes_pb, "PIRc"],
+  roi_pb_fc[genes_pb],
+  method = "spearman"
+)
+
+pirc_self_correlation <- data.frame(
+  analysis = c("Spot-level", "Pseudobulk"),
+  genes = c(length(genes_spot), length(genes_pb)),
+  spearman_rho = c(spot_cor, pb_cor)
+)
+
+print(pirc_self_correlation)
+
+write.csv(
+  pirc_self_correlation,
+  file.path(r05_dir, "R05_full_vs_conserved_PIRc_correlation.csv"),
+  row.names = FALSE
+)
+```
+
+
+```{r}
+# R05 — Step 7: Full vs conserved PIRc spotlevel correlations
+
+other_regions <- c("dSTRr", "NAS", "dSTRc", "S1c")
+
+# Match conserved PIRc fold changes to original gene universe
+roi_fc <- setNames(
+  pirc_roi_deg$avg_log2FC,
+  pirc_roi_deg$gene
+)
+
+genes <- rownames(fc_matrix)
+
+stopifnot(all(genes %in% names(roi_fc)))
+
+roi_fc <- roi_fc[genes]
+
+# Compare correlations
+pirc_cor_comparison <- data.frame(
+  region = other_regions,
+
+  full_PIRc = sapply(other_regions, function(r) {
+    cor(fc_matrix[, "PIRc"], fc_matrix[, r],
+        method = "spearman")
+  }),
+
+  conserved_PIRc = sapply(other_regions, function(r) {
+    cor(roi_fc, fc_matrix[, r],
+        method = "spearman")
+  })
+)
+
+pirc_cor_comparison$change <- with(
+  pirc_cor_comparison,
+  conserved_PIRc - full_PIRc
+)
+
+print(pirc_cor_comparison, row.names = FALSE)
+
+write.csv(
+  pirc_cor_comparison,
+  file.path(r05_dir, "R05_PIRc_spot_correlations.csv"),
+  row.names = FALSE
+)
+```
+
+```{r}
+# R05 — Step 8: Full vs conserved PIRc pseudobulk correlations
+
+roi_pb_fc <- setNames(
+  pirc_roi_pb_deg$logFC,
+  pirc_roi_pb_deg$gene
+)
+
+# Genes tested in conserved PIRc and all five original regions
+common_genes <- intersect(
+  rownames(pb_fc_matrix),
+  names(roi_pb_fc)
+)
+
+common_genes <- common_genes[
+  complete.cases(pb_fc_matrix[
+    common_genes, c("PIRc", other_regions), drop = FALSE
+  ])
+]
+
+pirc_pb_cor_comparison <- data.frame(
+  region = other_regions,
+  full_PIRc = sapply(other_regions, function(r) {
+    cor(pb_fc_matrix[common_genes, "PIRc"],
+        pb_fc_matrix[common_genes, r],
+        method = "spearman")
+  }),
+  conserved_PIRc = sapply(other_regions, function(r) {
+    cor(roi_pb_fc[common_genes],
+        pb_fc_matrix[common_genes, r],
+        method = "spearman")
+  })
+)
+
+pirc_pb_cor_comparison$change <- with(
+  pirc_pb_cor_comparison,
+  conserved_PIRc - full_PIRc
+)
+
+cat("Matched genes:", length(common_genes), "\n")
+print(pirc_pb_cor_comparison, row.names = FALSE)
+
+write.csv(
+  pirc_pb_cor_comparison,
+  file.path(r05_dir, "R05_PIRc_pseudobulk_correlations.csv"),
+  row.names = FALSE
+)
+```
+
+```{r}
+# R05 — Step 9: Prepare matched RRHO rankings
+
+# Genes available in all four analysis variants
+roi_rrho_genes <- rrho_score_table$gene[
+  rrho_score_table$gene %in% pb_rrho_genes &
+  rrho_score_table$gene %in% pirc_roi_pb_deg$gene
+]
+
+# Original rankings
+rrho_roi_scores <- list(
+  spot_full = rrho_score_table[
+    match(roi_rrho_genes, rrho_score_table$gene), ],
+  pseudobulk_full = pb_rrho_scores[
+    match(roi_rrho_genes, pb_rrho_scores$gene), ]
+)
+
+# Conserved ROI rankings: change only PIRc
+rrho_roi_scores$spot_conserved <- rrho_roi_scores$spot_full
+rrho_roi_scores$pseudobulk_conserved <- rrho_roi_scores$pseudobulk_full
+
+s <- pirc_roi_deg[
+  match(roi_rrho_genes, pirc_roi_deg$gene), ]
+
+p <- pirc_roi_pb_deg[
+  match(roi_rrho_genes, pirc_roi_pb_deg$gene), ]
+
+rrho_roi_scores$spot_conserved$PIRc <-
+  sign(s$avg_log2FC) * -log10(pmax(s$p_val, 1e-300))
+
+rrho_roi_scores$pseudobulk_conserved$PIRc <-
+  sign(p$logFC) * -log10(pmax(p$PValue, 1e-300))
+
+# Verify matched data
+stopifnot(all(vapply(rrho_roi_scores, function(x) {
+  identical(x$gene, roi_rrho_genes) &&
+    all(is.finite(as.matrix(x[, c("PIRc", other_regions)])))
+}, logical(1))))
+
+cat("Matched RRHO genes:", length(roi_rrho_genes), "\n")
+print(sapply(rrho_roi_scores, nrow))
+```
+
+```{r}
+# R05 — Step 10: Full vs conserved PIRc RRHO
+
+rrho_roi_results <- list()
+rrho_roi_summary <- list()
+
+for (i in seq_along(other_regions)) {
+
+  region <- other_regions[i]
+  pair <- paste("PIRc", region, sep = "_vs_")
+
+  rrho_roi_results[[pair]] <- list()
+
+  for (method in names(rrho_roi_scores)) {
+
+    x <- rrho_roi_scores[[method]]
+
+    input <- data.frame(
+      id = x$gene,
+      a = x$PIRc,
+      b = x[[region]]
+    )
+
+    set.seed(27072026L + i)
+
+    rr <- RedRibbon::RedRibbon(
+      input,
+      enrichment_mode = "hyper-two-tailed"
+    )
+
+    q <- RedRibbon::quadrants(
+      rr,
+      algorithm = "ea",
+      permutation = TRUE,
+      whole = FALSE
+    )
+
+    rrho_roi_results[[pair]][[method]] <- list(
+      input = input,
+      rrho = rr,
+      quadrants = q
+    )
+
+    for (quadrant in c("upup", "downdown")) {
+
+      z <- q[[quadrant]]
+
+      rrho_roi_summary[[length(rrho_roi_summary) + 1]] <-
+        data.frame(
+          pair = pair,
+          method = method,
+          quadrant = quadrant,
+          log_pvalue = if (is.null(z)) NA_real_ else z$log_pvalue,
+          log_padj = if (is.null(z)) NA_real_ else z$log_padj,
+          direction = if (is.null(z)) NA_real_ else z$direction
+        )
+    }
+  }
+
+  cat("Completed:", pair, "\n")
+}
+
+rrho_roi_summary <- dplyr::bind_rows(rrho_roi_summary)
+
+write.csv(
+  rrho_roi_summary,
+  file.path(r05_dir, "R05_PIRc_RRHO_comparison.csv"),
+  row.names = FALSE
+)
+
+saveRDS(
+  rrho_roi_results,
+  file.path(r05_dir, "R05_PIRc_RRHO_objects.rds")
+)
+
+print(as.data.frame(rrho_roi_summary), row.names = FALSE)
+```
+
+```{r}
+# R05 — Step 11: Final RRHO sensitivity comparison
+
+r05_rrho_final <- rrho_roi_summary %>%
+  dplyr::select(pair, quadrant, method, log_padj) %>%
+  tidyr::pivot_wider(
+    names_from = method,
+    values_from = log_padj
+  ) %>%
+  dplyr::mutate(
+    spot_change = spot_conserved - spot_full,
+    pseudobulk_change = pseudobulk_conserved - pseudobulk_full,
+    pseudobulk_conserved_padj = exp(-pseudobulk_conserved)
+  )
+
+print(as.data.frame(r05_rrho_final), row.names = FALSE)
+
+write.csv(
+  r05_rrho_final,
+  file.path(r05_dir, "R05_RRHO_final_sensitivity.csv"),
+  row.names = FALSE
+)
+```
+
+```{r}
+# R05 — Step 12: Save consolidated results
+
+r05_final <- list(
+  roi_spots = roi_spots,
+  roi_spot_counts = lengths(roi_spots),
+  spot_deg = pirc_roi_deg,
+  pseudobulk_deg = pirc_roi_pb_deg,
+  original_deg_comparison = pirc_fc_comparison,
+  full_vs_conserved_correlation = pirc_self_correlation,
+  regional_spot_correlations = pirc_cor_comparison,
+  regional_pseudobulk_correlations = pirc_pb_cor_comparison,
+  rrho_statistics = rrho_roi_summary,
+  rrho_final_comparison = r05_rrho_final,
+  session_info = sessionInfo()
+)
+
+saveRDS(
+  r05_final,
+  file.path(r05_dir, "R05_complete_results.rds")
+)
+
+# Verify saved files
+saved_files <- list.files(
+  r05_dir,
+  full.names = TRUE
+)
+
+cat("Files saved:", length(saved_files), "\n")
+print(basename(saved_files))
+
+stopifnot(
+  file.exists(file.path(r05_dir, "R05_complete_results.rds")),
+  file.exists(file.path(r05_dir, "R05_PIRc_RRHO_objects.rds")),
+  file.exists(file.path(r05_dir, "R05_conserved_PIRc_input.rds"))
+)
+
+cat("\nR05 final saving verified.\n")
+```
+

@@ -22,6 +22,17 @@ analysis/
     04_cross_region_similarity.Rmd
     05_RRHO_transcriptional_programs.Rmd
 
+revision/
+    R00_Data-integrity.Rmd
+    R01_Original-spot-level-DEG.Rmd
+    R02_Bulk-level-DEG.Rmd
+    R03_Original-spot-level-vs-bulk-pathway.Rmd
+    R04_Original-spot-level-vs-bulk-RRHO.Rmd
+    R05_Original-PIRc-vs-conserved-PIRc.Rmd
+    R06_PIRc-ROI-vs-random-spot-sampling.Rmd
+    R07_Original-spot-vs-bulk-RRHO-GO-enrichment.Rmd
+    R08_Supplementary-Figures.Rmd
+
 
 ## Data availability
 
@@ -44,6 +55,27 @@ region-wise differential expression analysis
 GO/KEGG pathway analysis and semantic clustering
 cross-region Spearman and Jaccard similarity analysis
 rank-rank hypergeometric overlap (RRHO) analysis
+
+
+## Additional analyses performed during manuscript revision
+
+The revision/ directory contains the additional analysis notebooks generated during manuscript revision.
+
+These include:
+
+R00: Data integrity and anatomical coverage
+R01: Reproduction of the original spot-level differential gene expression analysis
+R02: Animal-level pseudobulk differential gene expression analysis
+R03: Functional enrichment analysis
+R04: Comparative cross-regional correlation and RRHO analyses
+R05: Anatomical sensitivity analysis of the caudal piriform cortex
+R06: Random spot-count-matched subsampling analysis
+R07: Functional enrichment of RRHO-associated transcriptional signatures
+R08: Generation of supplementary figures and tables
+
+The revision notebooks are intended to be run in numerical order within the same R session, using the repository root as the working directory and the processed Seurat object (Visium_Pain_clean.RData) available from Zenodo.
+
+The original analysis notebooks have been retained for reproducibility. The additional analyses complement the original exploratory spot-level workflow with animal-level pseudobulk and anatomical sensitivity analyses.
 
 
 ## Software

@@ -1,0 +1,606 @@
+---
+title: "R08_Supplementary-Figures"
+output: html_notebook
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r}
+# Supplementary Figure 5 — Step 1: Prepare matched gene set
+
+fig5_regions <- c("dSTRr", "NAS", "PIRc", "dSTRc", "S1c")
+
+fig5_genes <- Reduce(
+  intersect,
+  list(pb_rrho_genes, rownames(fc_matrix), rownames(pb_fc_matrix))
+)
+
+stopifnot(
+  length(fig5_genes) == 9065,
+  all(fig5_regions %in% colnames(fc_matrix)),
+  all(fig5_regions %in% colnames(pb_fc_matrix))
+)
+
+fig5_summary <- do.call(rbind, lapply(fig5_regions, function(region) {
+
+  spot <- fc_matrix[fig5_genes, region]
+  bulk <- pb_fc_matrix[fig5_genes, region]
+
+  valid <- is.finite(spot) & is.finite(bulk)
+
+  data.frame(
+    region = region,
+    n_genes = sum(valid),
+    spearman_rho = cor(spot[valid], bulk[valid], method = "spearman"),
+    spot_99pct = unname(quantile(abs(spot[valid]), 0.99)),
+    bulk_99pct = unname(quantile(abs(bulk[valid]), 0.99))
+  )
+}))
+
+print(fig5_summary, row.names = FALSE)
+```
+
+```{r}
+# Supplementary Figure 5 — Step 2: Gene-wise concordance
+
+fig5_dir <- file.path(revision_dir, "Supplementary_Figure_5")
+dir.create(fig5_dir, showWarnings = FALSE)
+
+fig5_data <- dplyr::bind_rows(lapply(fig5_regions, function(r) {
+  data.frame(
+    region = r,
+    spot = fc_matrix[fig5_genes, r],
+    pseudobulk = pb_fc_matrix[fig5_genes, r]
+  )
+}))
+
+fig5_data$region <- factor(
+  fig5_data$region,
+  levels = fig5_regions
+)
+
+fig5_labels <- setNames(
+  sprintf(
+    "%s\nρ = %.2f",
+    fig5_summary$region,
+    fig5_summary$spearman_rho
+  ),
+  fig5_summary$region
+)
+
+# Shared display limits covering at least the central 99%
+fig5_limit <- ceiling(
+  max(fig5_summary$spot_99pct,
+      fig5_summary$bulk_99pct) * 10
+) / 10 + 0.1
+
+fig5_A <- ggplot2::ggplot(
+  fig5_data,
+  ggplot2::aes(x = spot, y = pseudobulk)
+) +
+  ggplot2::geom_bin2d(
+    binwidth = c(0.05, 0.05)
+  ) +
+  ggplot2::geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed",
+    linewidth = 0.35,
+    colour = "grey30"
+  ) +
+  ggplot2::facet_wrap(
+    ~region,
+    nrow = 1,
+    labeller = ggplot2::as_labeller(fig5_labels)
+  ) +
+  ggplot2::scale_fill_viridis_c(
+  trans = "sqrt",
+  breaks = c(1, 10, 25, 50, 100, 200, 400),
+  name = "Genes\nper bin"
+) +
+  ggplot2::coord_fixed(
+    xlim = c(-fig5_limit, fig5_limit),
+    ylim = c(-fig5_limit, fig5_limit),
+    expand = FALSE
+  ) +
+  ggplot2::labs(
+    x = "Spot-level log2 fold change",
+    y = "Pseudobulk log2 fold change"
+  ) +
+  ggplot2::theme_classic(base_size = 11) +
+  ggplot2::theme(
+    strip.background = ggplot2::element_blank(),
+    strip.text = ggplot2::element_text(
+      face = "bold",
+      size = 11
+    ),
+    panel.border = ggplot2::element_rect(
+      colour = "grey75",
+      fill = NA,
+      linewidth = 0.3
+    )
+  )
+
+print(fig5_A)
+
+ggplot2::ggsave(
+  file.path(fig5_dir, "SuppFig5_A.pdf"),
+  fig5_A,
+  width = 15,
+  height = 4,
+  units = "in"
+)
+```
+
+```{r}
+# Supplementary Figure 5 — Step 3: Regional correlation heatmaps
+
+fig5_B_data <- dplyr::bind_rows(
+  lapply(c("Spot-level", "Pseudobulk"), function(method) {
+
+    fc <- if (method == "Spot-level") fc_matrix else pb_fc_matrix
+
+    cm <- cor(
+      fc[fig5_genes, fig5_regions],
+      method = "spearman",
+      use = "pairwise.complete.obs"
+    )
+
+    x <- as.data.frame(as.table(cm))
+    names(x) <- c("region_y", "region_x", "rho")
+    x$method <- method
+    x
+  })
+)
+
+fig5_B_data$rho[
+  fig5_B_data$region_x == fig5_B_data$region_y
+] <- NA_real_
+
+fig5_B_data$region_x <- factor(
+  fig5_B_data$region_x, levels = fig5_regions
+)
+
+fig5_B_data$region_y <- factor(
+  fig5_B_data$region_y, levels = rev(fig5_regions)
+)
+
+fig5_B_data$method <- factor(
+  fig5_B_data$method,
+  levels = c("Spot-level", "Pseudobulk")
+)
+
+fig5_B_data$label <- ifelse(
+  is.na(fig5_B_data$rho), "",
+  sprintf("%.3f", fig5_B_data$rho)
+)
+
+fig5_B_data$text_color <- ifelse(
+  !is.na(fig5_B_data$rho) & fig5_B_data$rho >= 0.28,
+  "white", "black"
+)
+
+fig5_B <- ggplot2::ggplot(
+  fig5_B_data,
+  ggplot2::aes(x = region_x, y = region_y, fill = rho)
+) +
+  ggplot2::geom_tile(colour = "white", linewidth = 0.8) +
+  ggplot2::geom_text(
+    ggplot2::aes(label = label, colour = text_color),
+    size = 3.5
+  ) +
+  ggplot2::scale_color_identity() +
+  ggplot2::scale_fill_gradient(
+    low = "#EAF3F8",
+    high = "#24648B",
+    limits = c(0, 0.45),
+    breaks = seq(0, 0.4, 0.1),
+    na.value = "grey95",
+    name = "Spearman's rho"
+  ) +
+  ggplot2::facet_wrap(~method, nrow = 1) +
+  ggplot2::coord_equal() +
+  ggplot2::labs(x = NULL, y = NULL) +
+  ggplot2::theme_minimal(base_size = 11) +
+  ggplot2::theme(
+    panel.grid = ggplot2::element_blank(),
+    panel.spacing.x = grid::unit(7, "mm"),
+    strip.text = ggplot2::element_text(
+      face = "bold", size = 12
+    ),
+    axis.text.x = ggplot2::element_text(
+      angle = 45, hjust = 1
+    ),
+    legend.position = "right"
+  )
+
+print(fig5_B)
+
+ggplot2::ggsave(
+  file.path(fig5_dir, "SuppFig5_B.pdf"),
+  fig5_B,
+  width = 9.5,
+  height = 4.5
+)
+```
+
+```{r}
+# Supplementary Figure 6 — Step 1: Generate matched RRHO maps
+
+fig6_dir <- file.path(revision_dir, "Supplementary_Figure_6")
+dir.create(fig6_dir, showWarnings = FALSE)
+
+fig6_pairs <- c("dSTRr_vs_NAS", "dSTRc_vs_S1c")
+
+fig6_plots <- list()
+
+for (pair in fig6_pairs) {
+
+  regions <- strsplit(pair, "_vs_", fixed = TRUE)[[1]]
+
+  for (method in c("spot", "pseudobulk")) {
+
+    obj <- rrho_matched_all[[pair]][[method]]
+
+    stopifnot(nrow(obj$rrho$data) == 9065)
+
+    p <- RedRibbon::ggRedRibbon(
+      obj$rrho,
+      quadrants = obj$quadrants,
+      labels = regions,
+      repel.force = 250,
+      base_size = 18
+    ) +
+      ggplot2::coord_fixed(ratio = 1, clip = "off")
+
+    fig6_plots[[paste(pair, method, sep = "__")]] <- p
+  }
+}
+
+# Common color scale across all four panels
+fig6_max <- ceiling(max(vapply(
+  fig6_plots,
+  function(p) max(abs(p$data$value), na.rm = TRUE),
+  numeric(1)
+)) / 10) * 10
+
+for (key in names(fig6_plots)) {
+
+  p <- fig6_plots[[key]] +
+    ggplot2::scale_fill_gradientn(
+      colours = rrho_matched_all[[fig6_pairs[1]]][["spot"]]$rrho$ggplot_colours,
+      limits = c(-fig6_max, fig6_max),
+      breaks = c(-fig6_max, 0, fig6_max),
+      name = "Signed -ln(P)"
+    )
+
+  fig6_plots[[key]] <- p
+
+  ggplot2::ggsave(
+    file.path(fig6_dir, paste0("SuppFig6_", key, ".pdf")),
+    p,
+    width = 6.5,
+    height = 5.5
+  )
+}
+
+print(fig6_plots[["dSTRr_vs_NAS__pseudobulk"]])
+```
+
+```{r}
+# Supplementary Figure 6 — Step 2: RRHO comparison table
+
+fig6_rrho_table <- do.call(rbind, lapply(
+    names(rrho_matched_all), function(pair) {
+
+        s <- rrho_matched_all[[pair]]$spot$quadrants
+        p <- rrho_matched_all[[pair]]$pseudobulk$quadrants
+
+        regions <- strsplit(pair, "_vs_", fixed = TRUE)[[1]]
+
+        data.frame(
+            Region1 = regions[1],
+            Region2 = regions[2],
+
+            Spot_upup = round(s$upup$log_pvalue / log(10), 1),
+            Pseudobulk_upup = round(p$upup$log_pvalue / log(10), 1),
+
+            Spot_downdown = round(s$downdown$log_pvalue / log(10), 1),
+            Pseudobulk_downdown = round(p$downdown$log_pvalue / log(10), 1),
+
+            Spot_upup_padj = signif(s$upup$padj, 3),
+            Pseudobulk_upup_padj = signif(p$upup$padj, 3),
+
+            Spot_downdown_padj = signif(s$downdown$padj, 3),
+            Pseudobulk_downdown_padj = signif(p$downdown$padj, 3)
+        )
+    }
+))
+
+stopifnot(
+    nrow(fig6_rrho_table) == 10,
+    all(is.finite(as.matrix(fig6_rrho_table[, -c(1, 2)])))
+)
+
+print(fig6_rrho_table, row.names = FALSE)
+
+write.csv(
+    fig6_rrho_table,
+    file.path(fig6_dir, "SuppTable_RRHO_comparison.csv"),
+    row.names = FALSE
+)
+```
+
+```{r}
+# Supplementary Figure 7 — Step 1: Verify PIRc spot assignments
+
+fig7_dir <- file.path(revision_dir, "Supplementary_Figure_7")
+dir.create(fig7_dir, showWarnings = FALSE)
+
+expected <- data.frame(
+  sample = c("sham1", "sham2", "SNI1", "SNI2"),
+  original = c(53, 80, 92, 10),
+  conserved = c(14, 27, 16, 10)
+)
+
+labels <- setNames(
+  as.character(experiment$labels),
+  colnames(experiment)
+)
+
+check <- do.call(rbind, lapply(seq_len(nrow(expected)), function(i) {
+
+  s <- expected$sample[i]
+
+  coords <- Seurat::GetTissueCoordinates(experiment[[s]])
+
+  pirc_ids <- intersect(
+    rownames(coords),
+    names(labels)[labels == "PIRc"]
+  )
+
+  roi_ids <- roi_spots[[s]]
+
+  data.frame(
+    sample = s,
+    original = length(pirc_ids),
+    conserved = length(roi_ids),
+    all_ROI_spots_in_PIRc = all(roi_ids %in% pirc_ids)
+  )
+}))
+
+print(check, row.names = FALSE)
+
+stopifnot(
+  all(check$original == expected$original),
+  all(check$conserved == expected$conserved),
+  all(check$all_ROI_spots_in_PIRc),
+  !anyDuplicated(unlist(roi_spots, use.names = FALSE))
+)
+```
+
+```{r}
+# Supplementary Figure 7 — Step 2: PIRc anatomical coverage
+
+fig7_obj <- experiment
+
+# Classify original and conserved PIRc spots
+fig7_status <- setNames(
+  rep("Other regions", ncol(fig7_obj)),
+  colnames(fig7_obj)
+)
+
+fig7_status[fig7_obj$labels == "PIRc"] <- "PIRc outside ROI"
+
+roi_ids <- unlist(roi_spots, use.names = FALSE)
+
+fig7_status[roi_ids] <- "Conserved PIRc ROI"
+
+fig7_obj$PIRc_status <- factor(
+  fig7_status[colnames(fig7_obj)],
+  levels = c(
+    "Other regions",
+    "PIRc outside ROI",
+    "Conserved PIRc ROI"
+  )
+)
+
+# Generate four anatomical close-ups
+fig7_A_plots <- lapply(
+  c("sham1", "sham2", "SNI1", "SNI2"),
+  function(s) {
+
+    coords <- Seurat::GetTissueCoordinates(fig7_obj[[s]])
+
+    ids <- intersect(
+      rownames(coords),
+      names(fig7_status)[fig7_status != "Other regions"]
+    )
+
+    xy <- coords[ids, , drop = FALSE]
+
+    xy$status <- ifelse(
+      rownames(xy) %in% roi_spots[[s]],
+      "Conserved PIRc ROI",
+      "PIRc outside ROI"
+    )
+
+    # Square crop with anatomical context
+    span <- max(
+      diff(range(xy$imagecol)),
+      diff(range(xy$imagerow)),
+      110
+    ) * 1.8
+
+    cx <- mean(range(xy$imagecol))
+    cy <- mean(range(xy$imagerow))
+
+    # H&E background without original spot markers
+    p <- Seurat::SpatialDimPlot(
+      fig7_obj,
+      images = s,
+      group.by = "PIRc_status",
+      pt.size.factor = 0.05,
+      alpha = 0,
+      image.alpha = 1,
+      combine = FALSE
+    )[[1]]
+
+    # Add original and conserved PIRc spots
+    p +
+      ggplot2::geom_point(
+        data = xy,
+        ggplot2::aes(
+          x = imagecol,
+          y = imagerow,
+          fill = status
+        ),
+        shape = 21,
+        size = 3.5,
+        colour = "black",
+        stroke = 0.2,
+        inherit.aes = FALSE
+      ) +
+      ggplot2::scale_fill_manual(
+        values = c(
+          "PIRc outside ROI" = "#377EB8",
+          "Conserved PIRc ROI" = "#E41A1C"
+        )
+      ) +
+      ggplot2::coord_fixed(
+        xlim = cx + c(-span / 2, span / 2),
+        ylim = cy + c(-span / 2, span / 2)
+      ) +
+      ggplot2::ggtitle(
+        sprintf(
+          "%s (%d/%d spots)",
+          s,
+          sum(xy$status == "Conserved PIRc ROI"),
+          nrow(xy)
+        )
+      ) +
+      ggplot2::theme(legend.position = "none")
+  }
+)
+
+# Assemble and export
+fig7_A <- patchwork::wrap_plots(fig7_A_plots, ncol = 2)
+
+print(fig7_A)
+
+ggplot2::ggsave(
+  file.path(fig7_dir, "SuppFig7_A_PIRc_ROI.pdf"),
+  fig7_A,
+  width = 12,
+  height = 10
+)
+```
+
+```{r}
+# Supplementary Figure 7 — Step 3: Random-sampling controls
+
+fig7_regions <- c("dSTRr", "NAS", "dSTRc", "S1c")
+
+fig7_B_data <- r06_region_cor
+fig7_B_summary <- r06_region_summary
+
+fig7_B_data$region <- factor(
+  fig7_B_data$region, levels = fig7_regions
+)
+
+fig7_B_summary$region <- factor(
+  fig7_B_summary$region, levels = fig7_regions
+)
+
+fig7_B <- ggplot2::ggplot(
+  fig7_B_data,
+  ggplot2::aes(x = random_rho)
+) +
+  ggplot2::geom_density(
+    fill = "#B8C9D6",
+    colour = "#365C74",
+    alpha = 0.8,
+    linewidth = 0.5
+  ) +
+  ggplot2::geom_vline(
+    data = fig7_B_summary,
+    ggplot2::aes(xintercept = random_median),
+    linetype = "dotted",
+    colour = "#365C74",
+    linewidth = 0.7
+  ) +
+  ggplot2::geom_vline(
+    data = fig7_B_summary,
+    ggplot2::aes(xintercept = conserved_median),
+    colour = "#D62728",
+    linewidth = 1
+  ) +
+  ggplot2::facet_wrap(~region, ncol = 2) +
+  ggplot2::labs(
+    x = "Spearman correlation (rho)",
+    y = "Density"
+  ) +
+  ggplot2::theme_classic(base_size = 14) +
+  ggplot2::theme(
+    strip.background = ggplot2::element_blank(),
+    strip.text = ggplot2::element_text(
+      face = "bold",
+      size = 14
+    ),
+    panel.spacing = grid::unit(1.2, "lines")
+  )
+
+print(fig7_B)
+
+ggplot2::ggsave(
+  file.path(fig7_dir, "SuppFig7_B_random_sampling.pdf"),
+  fig7_B,
+  width = 9,
+  height = 7
+)
+```
+
+```{r}
+# Supplementary Figure 7 — Step 4: PIRc fold-change stability
+
+fig7_C <- ggplot2::ggplot(
+  r06_self_cor,
+  ggplot2::aes(x = random_rho)
+) +
+  ggplot2::geom_density(
+    fill = "#B8C9D6",
+    colour = "#365C74",
+    alpha = 0.8,
+    linewidth = 0.6
+  ) +
+  ggplot2::geom_vline(
+    xintercept = median(r06_self_cor$random_rho, na.rm = TRUE),
+    colour = "#365C74",
+    linetype = "dotted",
+    linewidth = 0.8
+  ) +
+  ggplot2::geom_vline(
+    xintercept = median(r06_self_cor$conserved_rho, na.rm = TRUE),
+    colour = "#D62728",
+    linewidth = 1
+  ) +
+  ggplot2::scale_x_continuous(
+    limits = c(0, 1),
+    breaks = seq(0, 1, 0.2)
+  ) +
+  ggplot2::labs(
+    x = expression("Spearman correlation with full PIRc (" * rho * ")"),
+    y = "Density"
+  ) +
+  ggplot2::theme_classic(base_size = 14)
+
+print(fig7_C)
+
+ggplot2::ggsave(
+  file.path(fig7_dir, "SuppFig7_C_PIRc_foldchange_stability.pdf"),
+  fig7_C,
+  width = 7,
+  height = 4
+)
+```
+

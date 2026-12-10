@@ -1,0 +1,338 @@
+---
+title: "R06_PIRc-ROI-vs-random-spot-sampling"
+output: html_notebook
+editor_options: 
+  chunk_output_type: console
+---
+
+
+```{r}
+# R06 — Step 1: Prepare random spot-sampling analysis
+
+r06_dir <- file.path(
+  revision_dir, "R06_PIRc_ROI-vs-Spot-Sampling"
+)
+dir.create(r06_dir, showWarnings = FALSE)
+
+samples <- c("sham1", "sham2", "SNI1", "SNI2")
+
+# All original PIRc spots, separated by animal
+pirc_full_spots <- setNames(
+  lapply(samples, function(s) {
+    rownames(meta)[
+      meta$labels == "PIRc" & meta$sample == s
+    ]
+  }),
+  samples
+)
+
+# Target: match the conserved ROI spot counts
+target_n <- lengths(roi_spots)[samples]
+
+sampling_design <- data.frame(
+  sample = samples,
+  full_PIRc = lengths(pirc_full_spots),
+  conserved_ROI = target_n,
+  fraction = round(target_n / lengths(pirc_full_spots), 3)
+)
+
+# Fixed gene universe for subsequent comparisons
+r06_genes <- intersect(
+  pb_rrho_genes,
+  pirc_roi_pb_deg$gene
+)
+
+# Verify sampling design
+stopifnot(
+  all(target_n <= lengths(pirc_full_spots)),
+  all(vapply(samples, function(s) {
+    all(roi_spots[[s]] %in% pirc_full_spots[[s]])
+  }, logical(1))),
+  length(r06_genes) == 3523
+)
+
+set.seed(261126)
+n_iterations <- 500L
+
+print(sampling_design, row.names = FALSE)
+cat("\nMatched genes:", length(r06_genes), "\n")
+cat("Planned iterations:", n_iterations, "\n")
+```
+
+```{r}
+# R06 — Step 2: Random sampling and pseudobulk analysis
+
+set.seed(261126)
+
+group <- factor(
+  c("sham", "sham", "SNI", "SNI"),
+  levels = c("sham", "SNI")
+)
+design <- model.matrix(~ group)
+
+# Store log2FC for the 3,523 reference genes
+r06_fc <- matrix(
+  NA_real_,
+  nrow = length(r06_genes),
+  ncol = n_iterations,
+  dimnames = list(r06_genes, paste0("iteration_", seq_len(n_iterations)))
+)
+
+r06_spot_draws <- vector("list", n_iterations)
+r06_tested <- integer(n_iterations)
+
+for (i in seq_len(n_iterations)) {
+
+  # Randomly select the same number of spots per animal as R05
+  selected <- setNames(
+    lapply(samples, function(s) {
+      sample(pirc_full_spots[[s]], target_n[s])
+    }),
+    samples
+  )
+
+  r06_spot_draws[[i]] <- selected
+
+  # Aggregate raw counts separately for each animal
+  pb <- sapply(samples, function(s) {
+    Matrix::rowSums(counts[, selected[[s]], drop = FALSE])
+  })
+
+  # Repeat the R05 edgeR workflow
+  y <- edgeR::DGEList(counts = pb, group = group)
+  keep <- edgeR::filterByExpr(y, design = design)
+  y <- y[keep, , keep.lib.sizes = FALSE]
+  y <- edgeR::calcNormFactors(y)
+  y <- edgeR::estimateDisp(y, design)
+
+  fit <- edgeR::glmQLFit(y, design, robust=TRUE)
+  result <- edgeR::glmQLFTest(fit, coef = 2)$table
+
+  # Record fold changes for genes available in this iteration
+  idx <- match(r06_genes, rownames(result))
+  r06_fc[, i] <- result$logFC[idx]
+  r06_tested[i] <- sum(!is.na(idx))
+
+  if (i %% 50 == 0) {
+    cat("Completed:", i, "/", n_iterations, "\n")
+  }
+}
+
+# Save all results and exact random selections
+saveRDS(
+  list(
+    logFC = r06_fc,
+    spot_draws = r06_spot_draws,
+    tested_genes = r06_tested,
+    seed = 261126
+  ),
+  file.path(r06_dir, "R06_random_sampling_results.rds")
+)
+
+cat("\nCompleted iterations:", ncol(r06_fc), "\n")
+cat("Median matched genes tested:", median(r06_tested), "\n")
+cat("Range:", range(r06_tested), "\n")
+```
+
+```{r}
+# R06 — Step 3: Verify gene coverage across random samples
+
+gene_coverage <- rowMeans(is.finite(r06_fc))
+
+cat("Genes tested in all 500 iterations:",
+    sum(gene_coverage == 1), "\n")
+
+cat("Genes tested in at least 95% of iterations:",
+    sum(gene_coverage >= 0.95), "\n")
+
+cat("Genes never tested:",
+    sum(gene_coverage == 0), "\n")
+
+cat("Median gene coverage:",
+    round(median(gene_coverage) * 100, 1), "%\n")
+```
+
+```{r}
+# R06 — Step 4: Full PIRc vs random and conserved ROI
+
+full_fc <- pb_fc_matrix[r06_genes, "PIRc"]
+
+conserved_fc <- setNames(
+  pirc_roi_pb_deg$logFC,
+  pirc_roi_pb_deg$gene
+)[r06_genes]
+
+r06_self_cor <- do.call(rbind, lapply(seq_len(n_iterations), function(i) {
+
+  random_fc <- r06_fc[, i]
+
+  valid <- is.finite(full_fc) &
+           is.finite(conserved_fc) &
+           is.finite(random_fc)
+
+  data.frame(
+    iteration = i,
+    n_genes = sum(valid),
+    random_rho = cor(full_fc[valid], random_fc[valid],
+                     method = "spearman"),
+    conserved_rho = cor(full_fc[valid], conserved_fc[valid],
+                        method = "spearman")
+  )
+}))
+
+cat("Random sampling correlations:\n")
+print(quantile(r06_self_cor$random_rho,
+               c(0.025, 0.5, 0.975)))
+
+cat("\nConserved ROI correlations (matched genes):\n")
+print(quantile(r06_self_cor$conserved_rho,
+               c(0.025, 0.5, 0.975)))
+
+cat("\nFraction of random samples with correlation <= conserved ROI:",
+    mean(r06_self_cor$random_rho <=
+         r06_self_cor$conserved_rho), "\n")
+
+write.csv(
+  r06_self_cor,
+  file.path(r06_dir, "R06_full_PIRc_correlation_sampling.csv"),
+  row.names = FALSE
+)
+```
+
+```{r}
+# R06 — Step 5: Regional correlation sampling control
+
+r06_region_cor <- dplyr::bind_rows(
+  lapply(seq_len(n_iterations), function(i) {
+
+    random_fc <- r06_fc[, i]
+
+    dplyr::bind_rows(
+      lapply(other_regions, function(region) {
+
+        region_fc <- pb_fc_matrix[r06_genes, region]
+
+        valid <- is.finite(random_fc) &
+                 is.finite(conserved_fc) &
+                 is.finite(full_fc) &
+                 is.finite(region_fc)
+
+        data.frame(
+          iteration = i,
+          region = region,
+          n_genes = sum(valid),
+          random_rho = cor(
+            random_fc[valid], region_fc[valid],
+            method = "spearman"
+          ),
+          conserved_rho = cor(
+            conserved_fc[valid], region_fc[valid],
+            method = "spearman"
+          )
+        )
+      })
+    )
+  })
+)
+
+r06_region_summary <- r06_region_cor %>%
+  dplyr::group_by(region) %>%
+  dplyr::summarise(
+    random_median = median(random_rho),
+    random_2.5 = unname(quantile(random_rho, 0.025)),
+    random_97.5 = unname(quantile(random_rho, 0.975)),
+    conserved_median = median(conserved_rho),
+    fraction_random_below_ROI = mean(random_rho <= conserved_rho),
+    .groups = "drop"
+  )
+
+print(as.data.frame(r06_region_summary), row.names = FALSE)
+
+write.csv(
+  r06_region_cor,
+  file.path(r06_dir, "R06_regional_correlations_500_iterations.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  r06_region_summary,
+  file.path(r06_dir, "R06_regional_correlation_summary.csv"),
+  row.names = FALSE
+)
+```
+
+```{r}
+# R06 — Step 6: Fold-change magnitude sampling control
+
+r06_fc_magnitude <- dplyr::bind_rows(
+  lapply(seq_len(n_iterations), function(i) {
+
+    random_fc <- r06_fc[, i]
+
+    valid <- is.finite(random_fc) &
+             is.finite(conserved_fc) &
+             is.finite(full_fc)
+
+    data.frame(
+      iteration = i,
+      n_genes = sum(valid),
+      random_median = median(abs(random_fc[valid])),
+      conserved_median = median(abs(conserved_fc[valid])),
+      full_median = median(abs(full_fc[valid]))
+    )
+  })
+)
+
+cat("Random median |log2FC| distribution:\n")
+print(quantile(r06_fc_magnitude$random_median,
+               c(0.025, 0.5, 0.975)))
+
+cat("\nConserved ROI median |log2FC| distribution:\n")
+print(quantile(r06_fc_magnitude$conserved_median,
+               c(0.025, 0.5, 0.975)))
+
+cat("\nFraction random <= conserved:",
+    mean(r06_fc_magnitude$random_median <=
+         r06_fc_magnitude$conserved_median), "\n")
+
+write.csv(
+  r06_fc_magnitude,
+  file.path(r06_dir, "R06_fold_change_magnitude.csv"),
+  row.names = FALSE
+)
+```
+
+```{r}
+# R06 — Step 7: Save consolidated results
+
+r06_final <- list(
+  sampling_design = sampling_design,
+  genes = r06_genes,
+  n_iterations = n_iterations,
+  seed = 261126,
+  random_logFC = r06_fc,
+  random_spot_selections = r06_spot_draws,
+  genes_tested = r06_tested,
+  gene_coverage = gene_coverage,
+  full_vs_random_correlations = r06_self_cor,
+  regional_correlations = r06_region_cor,
+  regional_summary = r06_region_summary,
+  fold_change_magnitude = r06_fc_magnitude,
+  session_info = sessionInfo()
+)
+
+saveRDS(
+  r06_final,
+  file.path(r06_dir, "R06_complete_results.rds")
+)
+
+stopifnot(
+  file.exists(file.path(r06_dir, "R06_complete_results.rds")),
+  ncol(r06_fc) == 500,
+  length(r06_spot_draws) == 500
+)
+
+cat("R06 final results saved and verified.\n")
+print(basename(list.files(r06_dir)))
+```
+

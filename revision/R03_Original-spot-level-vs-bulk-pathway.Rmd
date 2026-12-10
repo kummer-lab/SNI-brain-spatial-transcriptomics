@@ -1,0 +1,345 @@
+---
+title: "R03_Original-spot-level-vs-bulk-pathway"
+output: html_notebook
+editor_options: 
+  chunk_output_type: console
+---
+
+
+```{r}
+# R03 — Step 1: Initialize and verify input gene sets
+
+r03_dir <- file.path(revision_dir, "R03_GO-Pathway")
+dir.create(r03_dir, showWarnings = FALSE)
+
+top5 <- c("dSTRr", "NAS", "dSTRc", "PIRc", "S1c")
+
+# Compare the two DEG selection criteria
+ora_input_check <- data.frame(
+  region = top5,
+
+  padj_only = sapply(top5, function(r) {
+    sum(degs_sig$region == r)
+  }),
+
+  padj_and_logFC = sapply(top5, function(r) {
+    sum(degs_sig_fc$region == r)
+  })
+)
+
+print(ora_input_check, row.names = FALSE)
+```
+
+```{r}
+# R03 — Step 2: Original gene mapping
+
+library(clusterProfiler)
+library(org.Mm.eg.db)
+library(dplyr)
+
+# Original background: all genes in the DEG table
+all_genes <- unique(deg_table_all$gene)
+
+# Primary SYMBOL mapping
+map1 <- clusterProfiler::bitr(
+  all_genes,
+  fromType = "SYMBOL",
+  toType = "ENTREZID",
+  OrgDb = org.Mm.eg.db
+)
+
+# Secondary mapping using aliases
+map2 <- clusterProfiler::bitr(
+  setdiff(all_genes, map1$SYMBOL),
+  fromType = "ALIAS",
+  toType = "ENTREZID",
+  OrgDb = org.Mm.eg.db
+) %>%
+  dplyr::rename(SYMBOL = ALIAS)
+
+# Combine exactly as in original script
+gene_map <- dplyr::bind_rows(map1, map2) %>%
+  dplyr::distinct(SYMBOL, .keep_all = TRUE)
+
+universe_genes <- unique(gene_map$ENTREZID)
+
+cat("Original genes:", length(all_genes), "\n")
+cat("Mapped gene symbols:", nrow(gene_map), "\n")
+cat("Unique Entrez IDs:", length(universe_genes), "\n")
+
+# Check mapped GO input genes per region
+mapped_input <- degs_sig %>%
+  dplyr::filter(region %in% top5) %>%
+  dplyr::inner_join(
+    gene_map,
+    by = c("gene" = "SYMBOL")
+  ) %>%
+  dplyr::group_by(region) %>%
+  dplyr::summarise(
+    mapped_genes = dplyr::n_distinct(ENTREZID),
+    .groups = "drop"
+  )
+
+print(as.data.frame(mapped_input), row.names = FALSE)
+```
+
+```{r}
+# R03 — Step 3: Original GO enrichment (NAS, upregulated)
+
+sig_up_NAS <- degs_sig %>%
+  dplyr::filter(region == "NAS", avg_log2FC > 0) %>%
+  dplyr::inner_join(gene_map, by = c("gene" = "SYMBOL")) %>%
+  dplyr::pull(ENTREZID) %>%
+  unique()
+
+ora_go_up_NAS <- clusterProfiler::enrichGO(
+  gene          = sig_up_NAS,
+  universe      = universe_genes,
+  OrgDb         = org.Mm.eg.db,
+  keyType       = "ENTREZID",
+  ont           = "ALL",
+  pAdjustMethod = "BH",
+  pvalueCutoff  = 0.05,
+  qvalueCutoff  = 0.2,
+  readable      = TRUE
+)
+
+nas_go <- as.data.frame(ora_go_up_NAS)
+
+cat("Input genes:", length(sig_up_NAS), "\n")
+cat("Significant GO terms:", nrow(nas_go), "\n")
+print(table(nas_go$ONTOLOGY))
+```
+
+```{r}
+# R03 — Step 4: GO enrichment for all five regions
+
+ora_go <- list()
+ora_summary <- list()
+
+for (region in top5) {
+  for (direction in c("all", "up", "down")) {
+
+    df <- degs_sig %>%
+      dplyr::filter(region == !!region)
+
+    if (direction == "up")
+      df <- dplyr::filter(df, avg_log2FC > 0)
+
+    if (direction == "down")
+      df <- dplyr::filter(df, avg_log2FC < 0)
+
+    genes <- df %>%
+      dplyr::inner_join(gene_map, by = c("gene" = "SYMBOL")) %>%
+      dplyr::pull(ENTREZID) %>%
+      unique()
+
+    result <- clusterProfiler::enrichGO(
+      gene          = genes,
+      universe      = universe_genes,
+      OrgDb         = org.Mm.eg.db,
+      keyType       = "ENTREZID",
+      ont           = "ALL",
+      pAdjustMethod = "BH",
+      pvalueCutoff  = 0.05,
+      qvalueCutoff  = 0.2,
+      readable      = TRUE
+    )
+
+    key <- paste(region, direction, sep = "_")
+    ora_go[[key]] <- result
+
+    x <- as.data.frame(result)
+
+    ora_summary[[key]] <- data.frame(
+      region = region,
+      direction = direction,
+      input_genes = length(genes),
+      BP = sum(x$ONTOLOGY == "BP"),
+      CC = sum(x$ONTOLOGY == "CC"),
+      MF = sum(x$ONTOLOGY == "MF"),
+      total = nrow(x)
+    )
+  }
+}
+
+ora_summary <- dplyr::bind_rows(ora_summary)
+
+saveRDS(
+  ora_go,
+  file.path(r03_dir, "R03_original_GO_enrichment.rds")
+)
+
+print(as.data.frame(ora_summary), row.names = FALSE)
+```
+
+```{r}
+# R03 — Step 5: Original GO pathway-contributing genes
+
+go_drivers <- dplyr::bind_rows(
+  lapply(top5, function(r) {
+    dplyr::bind_rows(
+      lapply(c("up", "down"), function(d) {
+
+        x <- as.data.frame(ora_go[[paste(r, d, sep = "_")]])
+
+        x <- x[
+          x$ONTOLOGY == "BP" & x$p.adjust < 0.05,
+          c("ID", "Description", "geneID"),
+          drop = FALSE
+        ]
+
+        x$region <- r
+        x$direction <- d
+        x
+      })
+    )
+  })
+)
+
+# Extract individual contributing genes
+go_genes <- go_drivers %>%
+  tidyr::separate_rows(geneID, sep = "/") %>%
+  dplyr::mutate(gene = trimws(geneID)) %>%
+  dplyr::select(region, direction, ID, Description, gene) %>%
+  dplyr::distinct()
+
+cat("Original GO BP term occurrences:", nrow(go_drivers), "\n")
+cat("Unique GO terms:", dplyr::n_distinct(go_drivers$ID), "\n")
+cat("Gene-pathway associations:", nrow(go_genes), "\n")
+```
+
+```{r}
+# R03 — Step 6: Normalized expression per animal
+
+go_expression <- dplyr::bind_rows(
+  lapply(top5, function(r) {
+
+    idx <- which(pb_samples$region == r)
+
+    y <- edgeR::DGEList(
+      counts = pb_counts[, idx, drop = FALSE],
+      group = pb_samples$group[idx]
+    )
+
+    keep <- edgeR::filterByExpr(y, group = y$samples$group)
+    y <- y[keep, , keep.lib.sizes = FALSE]
+    y <- edgeR::calcNormFactors(y, method = "TMM")
+
+    x <- edgeR::cpm(y)
+
+    data.frame(
+      region = r,
+      gene = rownames(x),
+      sham1 = x[, paste0(r, "__sham1")],
+      sham2 = x[, paste0(r, "__sham2")],
+      SNI1 = x[, paste0(r, "__SNI1")],
+      SNI2 = x[, paste0(r, "__SNI2")]
+    )
+  })
+)
+
+# Match original GO contributors to animal expression
+go_check <- go_genes %>%
+  dplyr::left_join(
+    go_expression,
+    by = c("region", "gene")
+  ) %>%
+  dplyr::mutate(
+    expected_sign = ifelse(direction == "up", 1, -1),
+    sham_mean = (sham1 + sham2) / 2,
+
+    SNI1_consistent =
+      expected_sign * (SNI1 - sham_mean) > 0,
+
+    SNI2_consistent =
+      expected_sign * (SNI2 - sham_mean) > 0,
+
+    both_consistent =
+      SNI1_consistent & SNI2_consistent,
+
+    complete_separation = dplyr::if_else(
+      direction == "up",
+      pmin(SNI1, SNI2) > pmax(sham1, sham2),
+      pmax(SNI1, SNI2) < pmin(sham1, sham2)
+    )
+  )
+
+cat("GO gene-pathway associations:", nrow(go_check), "\n")
+cat("Matched to pseudobulk:",
+    sum(!is.na(go_check$SNI1)), "\n")
+cat("Missing:", sum(is.na(go_check$SNI1)), "\n")
+```
+
+```{r}
+# R03 — Step 7: GO pathway consistency summary
+
+pb_fc <- dplyr::bind_rows(pb_results) %>%
+  dplyr::select(region, gene, pb_logFC = logFC)
+
+go_check <- go_check %>%
+  dplyr::left_join(pb_fc, by = c("region", "gene")) %>%
+  dplyr::mutate(
+    pb_consistent = expected_sign * pb_logFC > 0
+  )
+
+go_summary <- go_check %>%
+  dplyr::group_by(region, direction, ID, Description) %>%
+  dplyr::summarise(
+    n_genes = dplyr::n(),
+    n_tested = sum(!is.na(SNI1)),
+    pct_pb = round(100 * mean(pb_consistent, na.rm = TRUE), 1),
+    pct_SNI1 = round(100 * mean(SNI1_consistent, na.rm = TRUE), 1),
+    pct_SNI2 = round(100 * mean(SNI2_consistent, na.rm = TRUE), 1),
+    pct_both = round(100 * mean(both_consistent, na.rm = TRUE), 1),
+    pct_separated = round(100 * mean(complete_separation, na.rm = TRUE), 1),
+    .groups = "drop"
+  )
+
+write.csv(
+  go_summary,
+  file.path(r03_dir, "R03_GO_pseudobulk_consistency.csv"),
+  row.names = FALSE
+)
+
+cat("GO pathway occurrences:", nrow(go_summary), "\n\n")
+
+# Regional overview
+print(as.data.frame(
+  go_summary %>%
+    dplyr::group_by(region, direction) %>%
+    dplyr::summarise(
+      n_pathways = dplyr::n(),
+      median_pct_both = median(pct_both, na.rm = TRUE),
+      median_pct_separated = median(pct_separated, na.rm = TRUE),
+      .groups = "drop"
+    )
+), row.names = FALSE)
+```
+
+```{r}
+# Save gene-level results and regional summary
+
+saveRDS(
+  go_check,
+  file.path(r03_dir, "R03_GO_gene_level_consistency.rds")
+)
+
+go_regional_summary <- go_summary %>%
+  dplyr::group_by(region, direction) %>%
+  dplyr::summarise(
+    n_pathways = dplyr::n(),
+    median_pct_both = median(pct_both, na.rm = TRUE),
+    median_pct_separated = median(pct_separated, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+write.csv(
+  go_regional_summary,
+  file.path(r03_dir, "R03_GO_regional_summary.csv"),
+  row.names = FALSE
+)
+
+cat("R03 completed.\n")
+```
+

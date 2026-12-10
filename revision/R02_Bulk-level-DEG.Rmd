@@ -1,0 +1,334 @@
+---
+title: "R02_Bulk-level-DEG"
+output: html_notebook
+editor_options: 
+  chunk_output_type: console
+---
+
+
+```{r}
+# R02 — Step 1: Animal-level pseudobulk aggregation
+
+library(Matrix)
+
+r02_dir <- file.path(revision_dir, "R02_Pseudobulk")
+dir.create(r02_dir, showWarnings = FALSE)
+
+# Verify input integrity
+stopifnot(identical(colnames(counts), rownames(meta)))
+
+# Regions represented in all four animals
+complete_regions <- rownames(coverage)[
+  rowSums(coverage > 0) == 4
+]
+
+# Prepare spot metadata
+pb_meta <- meta[
+  meta$labels %in% complete_regions,
+  , drop = FALSE
+]
+
+pb_meta$region <- as.character(pb_meta$labels)
+pb_meta$pb_id <- paste(pb_meta$region, pb_meta$sample, sep = "__")
+
+# Aggregate raw counts by region and animal
+aggregation_matrix <- Matrix::sparse.model.matrix(
+  ~ 0 + pb_id,
+  data = pb_meta
+)
+
+pb_counts <- counts[, rownames(pb_meta), drop = FALSE] %*%
+  aggregation_matrix
+
+colnames(pb_counts) <- sub("^pb_id", "", colnames(pb_counts))
+
+# Verify aggregation
+stopifnot(
+  ncol(pb_counts) == 27 * 4,
+  sum(pb_counts) == sum(counts[, rownames(pb_meta)])
+)
+
+cat("Pseudobulk matrix:", dim(pb_counts), "\n")
+cat("Regions:", length(complete_regions), "\n")
+cat("Biological replicates per region: 4\n")
+
+cat("\nExample pseudobulk samples:\n")
+print(head(colnames(pb_counts), 12))
+```
+
+```{r}
+# R02 — Step 2: Pseudobulk sample metadata
+
+pb_samples <- data.frame(
+  pb_id = colnames(pb_counts),
+  region = sub("__.*$", "", colnames(pb_counts)),
+  sample = sub("^.*__", "", colnames(pb_counts))
+)
+
+pb_samples$group <- factor(
+  ifelse(grepl("^SNI", pb_samples$sample), "SNI", "sham"),
+  levels = c("sham", "SNI")
+)
+
+# Verify two animals per condition in every region
+group_counts <- table(pb_samples$region, pb_samples$group)
+
+stopifnot(
+  all(group_counts == 2),
+  identical(pb_samples$pb_id, colnames(pb_counts))
+)
+
+# Save reproducible inputs
+saveRDS(pb_counts, file.path(r02_dir, "R02_pseudobulk_counts.rds"))
+saveRDS(pb_samples, file.path(r02_dir, "R02_sample_metadata.rds"))
+
+cat("Sample assignments validated:", nrow(pb_samples), "\n")
+cat("Regions with 2 sham + 2 SNI:", nrow(group_counts), "\n")
+print(head(pb_samples, 8))
+```
+
+```{r}
+# R02 — Step 3: Pseudobulk DEG analysis (dSTRr)
+
+library(edgeR)
+
+# Select four biological samples
+idx <- which(pb_samples$region == "dSTRr")
+
+y <- edgeR::DGEList(
+  counts = pb_counts[, idx, drop = FALSE],
+  group = pb_samples$group[idx]
+)
+
+# Filter low-expression genes
+keep <- edgeR::filterByExpr(y, group = y$samples$group)
+y <- y[keep, , keep.lib.sizes = FALSE]
+
+# TMM normalization
+y <- edgeR::calcNormFactors(y, method = "TMM")
+
+# Statistical model: SNI versus sham
+design <- model.matrix(~ group, data = y$samples)
+
+y <- edgeR::estimateDisp(y, design)
+
+fit <- edgeR::glmQLFit(
+  y, design, robust = TRUE
+)
+
+test <- edgeR::glmQLFTest(
+  fit, coef = "groupSNI"
+)
+
+pb_dstrr <- edgeR::topTags(
+  test, n = Inf, sort.by = "none"
+)$table
+
+cat("Genes tested:", nrow(pb_dstrr), "\n")
+cat("FDR < 0.05:", sum(pb_dstrr$FDR < 0.05), "\n")
+cat("Nominal p < 0.05:", sum(pb_dstrr$PValue < 0.05), "\n")
+cat("\nNormalization factors:\n")
+print(y$samples[, c("group", "lib.size", "norm.factors")])
+```
+
+```{r}
+# R02 — Step 4: Region-wise pseudobulk DEG analysis
+
+pb_results <- list()
+
+for (region in complete_regions) {
+
+  idx <- which(pb_samples$region == region)
+
+  y <- edgeR::DGEList(
+    counts = pb_counts[, idx, drop = FALSE],
+    group = pb_samples$group[idx]
+  )
+
+  keep <- edgeR::filterByExpr(y, group = y$samples$group)
+  y <- y[keep, , keep.lib.sizes = FALSE]
+
+  y <- edgeR::calcNormFactors(y, method = "TMM")
+
+  design <- model.matrix(~ group, data = y$samples)
+
+  y <- edgeR::estimateDisp(y, design)
+
+  fit <- edgeR::glmQLFit(y, design, robust = TRUE)
+  test <- edgeR::glmQLFTest(fit, coef = "groupSNI")
+
+  result <- edgeR::topTags(
+    test, n = Inf, sort.by = "none"
+  )$table
+
+  result$gene <- rownames(result)
+  result$region <- region
+
+  pb_results[[region]] <- result
+}
+
+# Summarize regional results
+pb_summary <- dplyr::bind_rows(pb_results) %>%
+  dplyr::group_by(region) %>%
+  dplyr::summarise(
+    genes_tested = dplyr::n(),
+    nominal_p05 = sum(PValue < 0.05),
+    FDR05 = sum(FDR < 0.05),
+    .groups = "drop"
+  ) %>%
+  dplyr::arrange(dplyr::desc(FDR05), dplyr::desc(nominal_p05))
+
+# Save results
+saveRDS(
+  pb_results,
+  file.path(r02_dir, "R02_edgeR_all_regions.rds")
+)
+
+write.csv(
+  pb_summary,
+  file.path(r02_dir, "R02_edgeR_summary.csv"),
+  row.names = FALSE
+)
+
+print(as.data.frame(pb_summary), row.names = FALSE)
+```
+
+```{r}
+# R02 — Step 5: Spot-level versus pseudobulk DEG comparison
+
+top5 <- c("dSTRr", "NAS", "dSTRc", "PIRc", "S1c")
+
+spot_degs <- deg_table_all %>%
+  dplyr::filter(
+    region %in% top5,
+    p_val_adj < 0.05,
+    abs(avg_log2FC) > 0.25
+  ) %>%
+  dplyr::select(region, gene, spot_logFC = avg_log2FC)
+
+pb_degs <- dplyr::bind_rows(pb_results) %>%
+  dplyr::select(
+    region, gene,
+    pb_logFC = logFC,
+    pb_PValue = PValue,
+    pb_FDR = FDR
+  )
+
+deg_comparison <- spot_degs %>%
+  dplyr::left_join(pb_degs, by = c("region", "gene"))
+
+comparison_summary <- deg_comparison %>%
+  dplyr::group_by(region) %>%
+  dplyr::summarise(
+    spot_DEGs = dplyr::n(),
+    pb_tested = sum(!is.na(pb_logFC)),
+    same_direction = sum(spot_logFC * pb_logFC > 0, na.rm = TRUE),
+    pb_nominal_p05 = sum(
+      spot_logFC * pb_logFC > 0 & pb_PValue < 0.05,
+      na.rm = TRUE
+    ),
+    pb_FDR05 = sum(pb_FDR < 0.05, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+print(as.data.frame(comparison_summary), row.names = FALSE)
+
+write.csv(
+  deg_comparison,
+  file.path(r02_dir, "R02_spot_pseudobulk_comparison.csv"),
+  row.names = FALSE
+)
+```
+
+```{r}
+# R02 — Step 6: Individual-animal DEG consistency
+
+animal_deg <- dplyr::bind_rows(lapply(top5, function(r) {
+
+  x <- deg_comparison %>%
+    dplyr::filter(region == r, !is.na(pb_logFC))
+
+  idx <- which(pb_samples$region == r)
+
+  y <- edgeR::DGEList(
+    counts = pb_counts[, idx, drop = FALSE],
+    group = pb_samples$group[idx]
+  )
+
+  keep <- edgeR::filterByExpr(y, group = y$samples$group)
+  y <- y[keep, , keep.lib.sizes = FALSE]
+  y <- edgeR::calcNormFactors(y, method = "TMM")
+
+  expression <- edgeR::cpm(y)[x$gene, , drop = FALSE]
+
+  sham <- expression[, paste0(r, "__", c("sham1", "sham2"))]
+  sni  <- expression[, paste0(r, "__", c("SNI1", "SNI2"))]
+
+  direction <- sign(x$spot_logFC)
+
+  data.frame(
+    region = r,
+    gene = x$gene,
+    SNI1_consistent = direction *
+      (sni[, 1] - rowMeans(sham)) > 0,
+    SNI2_consistent = direction *
+      (sni[, 2] - rowMeans(sham)) > 0,
+    complete_separation = ifelse(
+      direction > 0,
+      apply(sni, 1, min) > apply(sham, 1, max),
+      apply(sni, 1, max) < apply(sham, 1, min)
+    )
+  )
+}))
+
+animal_summary <- animal_deg %>%
+  dplyr::group_by(region) %>%
+  dplyr::summarise(
+    n_genes = dplyr::n(),
+    pct_SNI1 = round(100 * mean(SNI1_consistent), 1),
+    pct_SNI2 = round(100 * mean(SNI2_consistent), 1),
+    pct_both = round(
+      100 * mean(SNI1_consistent & SNI2_consistent), 1
+    ),
+    pct_separated = round(
+      100 * mean(complete_separation), 1
+    ),
+    .groups = "drop"
+  )
+
+print(as.data.frame(animal_summary), row.names = FALSE)
+```
+
+```{r}
+# R02 — Step 7: Finalize and save
+
+write.csv(
+  animal_deg,
+  file.path(r02_dir, "R02_animal_DEG_consistency.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  animal_summary,
+  file.path(r02_dir, "R02_animal_consistency_summary.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  comparison_summary,
+  file.path(r02_dir, "R02_spot_pseudobulk_summary.csv"),
+  row.names = FALSE
+)
+
+saveRDS(
+  list(
+    pseudobulk_summary = pb_summary,
+    DEG_comparison = comparison_summary,
+    animal_consistency = animal_summary
+  ),
+  file.path(r02_dir, "R02_final_summary.rds")
+)
+
+cat("R02 results saved successfully.\n")
+```
+

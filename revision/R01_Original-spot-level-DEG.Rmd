@@ -1,0 +1,187 @@
+---
+title: "R01_Original-spot-level-DEG"
+output: html_notebook
+editor_options: 
+  chunk_output_type: console
+---
+
+
+```{r}
+# R01 — Step 1: Initialization
+
+r01_dir <- file.path(revision_dir, "R01_Spot-DEG")
+dir.create(r01_dir, showWarnings = FALSE)
+
+cat("Seurat version:", as.character(packageVersion("Seurat")), "\n")
+cat("SeuratObject version:",
+    as.character(packageVersion("SeuratObject")), "\n")
+
+cat("\nAvailable assays:\n")
+print(Assays(experiment))
+
+cat("\nSpatial assay class:\n")
+print(class(experiment[["Spatial"]]))
+
+cat("\nSpatial assay layers:\n")
+print(SeuratObject::Layers(experiment[["Spatial"]]))
+
+cat("\nNormalized expression matrix dimensions:\n")
+print(dim(SeuratObject::GetAssayData(
+  experiment, assay = "Spatial", layer = "data"
+)))
+
+cat("\nExperimental groups:\n")
+print(table(experiment$condition))
+```
+
+```{r}
+# R01 — Step 2: Test original DEG analysis in dSTRr
+
+# Update a working copy, preserving the original object
+experiment_deg <- UpdateSeuratObject(experiment)
+
+DefaultAssay(experiment_deg) <- "Spatial"
+
+# Original subsetting approach
+dstrr <- subset(
+  experiment_deg,
+  subset = labels == "dSTRr"
+)
+
+Idents(dstrr) <- "condition"
+
+cat("dSTRr spots:", ncol(dstrr), "\n")
+cat("Images:", paste(Images(dstrr), collapse = ", "), "\n")
+```
+
+```{r}
+# R01 — Step 3: Original dSTRr DEG analysis
+
+deg_dstrr <- FindMarkers(
+  object = dstrr,
+  ident.1 = "SNI",
+  ident.2 = "sham",
+  assay = "Spatial",
+  slot = "data",
+  fc.slot = "data",
+  test.use = "wilcox",
+  min.pct = 0,
+  logfc.threshold = 0,
+  only.pos = FALSE
+)
+
+# Apply original DEG criteria
+deg_dstrr_sig <- deg_dstrr[
+  !is.na(deg_dstrr$p_val_adj) &
+    deg_dstrr$p_val_adj < 0.05 &
+    abs(deg_dstrr$avg_log2FC) > 0.25,
+]
+
+cat("Genes tested:", nrow(deg_dstrr), "\n")
+cat("Significant DEGs:", nrow(deg_dstrr_sig), "\n")
+cat("Upregulated:", sum(deg_dstrr_sig$avg_log2FC > 0), "\n")
+cat("Downregulated:", sum(deg_dstrr_sig$avg_log2FC < 0), "\n")
+```
+
+```{r}
+# R01 — Step 4: Region-wise DEG analysis
+
+all_regions <- sort(unique(as.character(experiment_deg$labels)))
+deg_list <- list()
+
+for (region in all_regions) {
+
+  cat("Processing:", region, "\n")
+
+  region_obj <- subset(
+    experiment_deg,
+    subset = labels == region
+  )
+
+  Idents(region_obj) <- "condition"
+
+  if (!all(c("sham", "SNI") %in% levels(droplevels(Idents(region_obj))))) {
+    next
+  }
+
+  degs <- FindMarkers(
+    object = region_obj,
+    ident.1 = "SNI",
+    ident.2 = "sham",
+    assay = "Spatial",
+    slot = "data",
+    fc.slot = "data",
+    test.use = "wilcox",
+    min.pct = 0,
+    logfc.threshold = 0,
+    only.pos = FALSE
+  )
+
+  degs$gene <- rownames(degs)
+  degs$region <- region
+
+  deg_list[[region]] <- degs
+}
+
+deg_table_all <- dplyr::bind_rows(deg_list)
+
+deg_summary <- deg_table_all %>%
+  dplyr::filter(
+    p_val_adj < 0.05,
+    abs(avg_log2FC) > 0.25
+  ) %>%
+  dplyr::count(region, name = "n_DEGs") %>%
+  dplyr::arrange(dplyr::desc(n_DEGs))
+
+print(deg_summary)
+```
+
+```{r}
+# R01 — Step 5: Export original DEG results
+
+summarise_degs <- function(df) {
+  df %>%
+    dplyr::group_by(region) %>%
+    dplyr::summarise(
+      n_up_SNI = sum(avg_log2FC > 0),
+      n_down_SNI = sum(avg_log2FC < 0),
+      n_deg_total = dplyr::n(),
+      .groups = "drop"
+    ) %>%
+    dplyr::right_join(
+      data.frame(region = all_regions),
+      by = "region"
+    ) %>%
+    dplyr::mutate(
+      dplyr::across(
+        c(n_up_SNI, n_down_SNI, n_deg_total),
+        ~ tidyr::replace_na(.x, 0L)
+      )
+    ) %>%
+    dplyr::arrange(dplyr::desc(n_deg_total))
+}
+
+degs_sig <- deg_table_all %>%
+  dplyr::filter(!is.na(p_val_adj), p_val_adj < 0.05)
+
+degs_sig_fc <- degs_sig %>%
+  dplyr::filter(abs(avg_log2FC) > 0.25)
+
+deg_summary_sig <- summarise_degs(degs_sig)
+deg_summary_sig_fc <- summarise_degs(degs_sig_fc)
+
+write.csv(deg_table_all,
+          file.path(r01_dir, "deg_table_all_regions-Sv5.csv"),
+          row.names = FALSE)
+
+write.csv(deg_summary_sig,
+          file.path(r01_dir, "deg_summary_sig-Sv5.csv"),
+          row.names = FALSE)
+
+write.csv(deg_summary_sig_fc,
+          file.path(r01_dir, "deg_summary_sig_fc-Sv5.csv"),
+          row.names = FALSE)
+
+print(head(deg_summary_sig_fc, 10))
+```
+

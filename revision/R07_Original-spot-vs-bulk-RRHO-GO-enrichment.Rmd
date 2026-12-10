@@ -1,0 +1,350 @@
+---
+title: "R07_Original-spot-vs-bulk-RRHO-GO-enrichment"
+output: html_notebook
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r}
+# R07 — Step 1: Prepare matched RRHO leading-edge gene sets
+
+r07_dir <- file.path(
+  revision_dir, "R07_RRHO-GO-Enrichment"
+)
+dir.create(r07_dir, showWarnings = FALSE)
+
+# Common gene universe from R04
+r07_universe <- pb_rrho_genes
+
+stopifnot(length(r07_universe) == 9065)
+
+# Extract leading-edge genes for all regional comparisons
+r07_gene_sets <- list()
+
+for (pair in names(rrho_matched_all)) {
+
+  for (method in c("spot", "pseudobulk")) {
+
+    obj <- rrho_matched_all[[pair]][[method]]
+
+    for (quadrant in c("upup", "downdown")) {
+
+      key <- paste(pair, method, quadrant, sep = "__")
+
+      positions <- obj$quadrants[[quadrant]]$positions
+
+      genes <- unique(obj$input$id[positions])
+      genes <- intersect(genes, r07_universe)
+
+      r07_gene_sets[[key]] <- genes
+    }
+  }
+}
+
+# Verify gene sets
+r07_set_summary <- data.frame(
+  comparison = names(r07_gene_sets),
+  n_genes = lengths(r07_gene_sets)
+)
+
+stopifnot(
+  length(r07_gene_sets) == 40,
+  all(lengths(r07_gene_sets) > 0)
+)
+
+cat("GO background genes:", length(r07_universe), "\n")
+cat("Leading-edge gene sets:", length(r07_gene_sets), "\n")
+
+print(r07_set_summary, row.names = FALSE)
+
+saveRDS(
+  list(
+    universe = r07_universe,
+    gene_sets = r07_gene_sets
+  ),
+  file.path(r07_dir, "R07_RRHO_GO_input.rds")
+)
+```
+
+```{r}
+# R07 — Step 2: Matched spot-level and pseudobulk GO enrichment
+
+r07_go <- lapply(r07_gene_sets, function(genes) {
+
+  result <- clusterProfiler::enrichGO(
+    gene = genes,
+    universe = r07_universe,
+    OrgDb = org.Mm.eg.db::org.Mm.eg.db,
+    keyType = "SYMBOL",
+    ont = "BP",
+    pAdjustMethod = "BH",
+    pvalueCutoff = 1,
+    qvalueCutoff = 1,
+    minGSSize = 10,
+    maxGSSize = 500,
+    readable = TRUE
+  )
+
+  as.data.frame(result)
+})
+
+# Combine results
+r07_go_table <- dplyr::bind_rows(
+  lapply(names(r07_go), function(key) {
+
+    x <- r07_go[[key]]
+    if (nrow(x) == 0) return(NULL)
+
+    parts <- strsplit(key, "__", fixed = TRUE)[[1]]
+
+    x$pair <- parts[1]
+    x$method <- parts[2]
+    x$quadrant <- parts[3]
+
+    x
+  })
+)
+
+# Summarize significant GO terms
+r07_go_summary <- r07_go_table %>%
+  dplyr::group_by(pair, quadrant, method) %>%
+  dplyr::summarise(
+    significant_GO = sum(p.adjust < 0.05, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  tidyr::pivot_wider(
+    names_from = method,
+    values_from = significant_GO
+  )
+
+print(as.data.frame(r07_go_summary), row.names = FALSE)
+
+# Save complete enrichment results
+saveRDS(
+  r07_go,
+  file.path(r07_dir, "R07_GO_all_results.rds")
+)
+
+write.csv(
+  r07_go_table,
+  file.path(r07_dir, "R07_GO_all_terms.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  subset(r07_go_table, p.adjust < 0.05),
+  file.path(r07_dir, "R07_GO_significant_terms.csv"),
+  row.names = FALSE
+)
+```
+
+```{r}
+# R07 — Step 3: Compare significant GO term identities
+
+r07_sig <- subset(r07_go_table, p.adjust < 0.05)
+
+focus_pairs <- c(
+  "dSTRr_vs_NAS",
+  "dSTRc_vs_S1c",
+  "PIRc_vs_dSTRc",
+  "PIRc_vs_S1c"
+)
+
+r07_term_overlap <- do.call(rbind, lapply(focus_pairs, function(p) {
+
+  do.call(rbind, lapply(c("upup", "downdown"), function(q) {
+
+    x <- r07_sig[
+      r07_sig$pair == p &
+      r07_sig$quadrant == q,
+    ]
+
+    spot_ids <- unique(x$ID[x$method == "spot"])
+    pb_ids <- unique(x$ID[x$method == "pseudobulk"])
+
+    data.frame(
+      pair = p,
+      quadrant = q,
+      spot_GO = length(spot_ids),
+      pseudobulk_GO = length(pb_ids),
+      shared_GO = length(intersect(spot_ids, pb_ids))
+    )
+  }))
+}))
+
+print(r07_term_overlap, row.names = FALSE)
+```
+
+```{r}
+# R07 — Step 4: Conserved GO terms in dSTRr–NAS up/up
+
+r07_focus <- r07_go_table |>
+  dplyr::filter(
+    pair == "dSTRr_vs_NAS",
+    quadrant == "upup",
+    p.adjust < 0.05
+  ) |>
+  dplyr::select(ID, Description, method, p.adjust) |>
+  tidyr::pivot_wider(
+    names_from = method,
+    values_from = p.adjust
+  ) |>
+  dplyr::filter(!is.na(spot), !is.na(pseudobulk)) |>
+  dplyr::arrange(pseudobulk)
+
+print(
+  as.data.frame(r07_focus),
+  row.names = FALSE
+)
+```
+
+```{r}
+# R07 — Step 5: Functional enrichment in remaining key relationships
+
+r07_check_pairs <- c("dSTRc_vs_S1c", "PIRc_vs_dSTRc")
+
+r07_pb_terms <- r07_go_table |>
+  dplyr::filter(
+    method == "pseudobulk",
+    pair %in% r07_check_pairs,
+    p.adjust < 0.05
+  ) |>
+  dplyr::select(
+    pair, quadrant, ID, Description,
+    pseudobulk_padj = p.adjust
+  )
+
+r07_spot_terms <- r07_go_table |>
+  dplyr::filter(method == "spot") |>
+  dplyr::select(
+    pair, quadrant, ID,
+    spot_padj = p.adjust
+  )
+
+r07_comparison <- r07_pb_terms |>
+  dplyr::left_join(
+    r07_spot_terms,
+    by = c("pair", "quadrant", "ID")
+  ) |>
+  dplyr::arrange(pair, quadrant, pseudobulk_padj)
+
+print(as.data.frame(r07_comparison), row.names = FALSE)
+```
+
+```{r}
+# R07 — Step 6: Original dSTRc–S1c GO terms in pseudobulk
+
+r07_dstrc_s1c <- r07_go_table |>
+  dplyr::filter(
+    pair == "dSTRc_vs_S1c",
+    quadrant == "upup"
+  ) |>
+  dplyr::select(
+    ID, Description, method, p.adjust
+  ) |>
+  tidyr::pivot_wider(
+    names_from = method,
+    values_from = p.adjust
+  ) |>
+  dplyr::filter(spot < 0.05) |>
+  dplyr::arrange(spot)
+
+print(
+  as.data.frame(r07_dstrc_s1c),
+  row.names = FALSE
+)
+```
+
+```{r}
+# R07 — Step 7: GO gene composition and enrichment
+
+r07_terms <- c(
+  "GO:0006119", # Oxidative phosphorylation
+  "GO:0045333", # Cellular respiration
+  "GO:0015980", # Energy derivation by oxidation
+  "GO:0033490", # Cholesterol biosynthesis (lathosterol)
+  "GO:0033489"  # Cholesterol biosynthesis (desmosterol)
+)
+
+r07_gene_comparison <- do.call(rbind, lapply(r07_terms, function(id) {
+
+  x <- r07_go_table[
+    r07_go_table$pair == "dSTRc_vs_S1c" &
+    r07_go_table$quadrant == "upup" &
+    r07_go_table$ID == id,
+  ]
+
+  s <- x[x$method == "spot", ]
+  b <- x[x$method == "pseudobulk", ]
+
+  stopifnot(nrow(s) == 1, nrow(b) == 1)
+
+  sg <- strsplit(s$geneID, "/", fixed = TRUE)[[1]]
+  bg <- strsplit(b$geneID, "/", fixed = TRUE)[[1]]
+
+  pb_le <- r07_gene_sets[["dSTRc_vs_S1c__pseudobulk__upup"]]
+
+  data.frame(
+    GO = s$Description,
+    spot_genes = length(sg),
+    pb_genes = length(bg),
+    shared_genes = length(intersect(sg, bg)),
+    spot_genes_in_pb_LE = sum(sg %in% pb_le),
+    spot_GeneRatio = s$GeneRatio,
+    pb_GeneRatio = b$GeneRatio,
+    BgRatio = s$BgRatio,
+    spot_FDR = signif(s$p.adjust, 3),
+    pb_FDR = signif(b$p.adjust, 3)
+  )
+}))
+
+print(r07_gene_comparison, row.names = FALSE)
+```
+
+```{r}
+# R07 — Step 8: Save and verify final results
+
+r07_final <- list(
+  universe = r07_universe,
+  gene_sets = r07_gene_sets,
+  gene_set_summary = r07_set_summary,
+  go_results = r07_go,
+  go_table = r07_go_table,
+  go_summary = r07_go_summary,
+  term_overlap = r07_term_overlap,
+  dSTRr_NAS_conserved_terms = r07_focus,
+  key_pair_comparison = r07_comparison,
+  dSTRc_S1c_original_terms = r07_dstrc_s1c,
+  dSTRc_S1c_gene_comparison = r07_gene_comparison,
+  session_info = sessionInfo()
+)
+
+saveRDS(
+  r07_final,
+  file.path(r07_dir, "R07_complete_results.rds")
+)
+
+write.csv(
+  r07_term_overlap,
+  file.path(r07_dir, "R07_GO_term_overlap.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  r07_gene_comparison,
+  file.path(r07_dir, "R07_GO_gene_comparison.csv"),
+  row.names = FALSE
+)
+
+# Verification
+stopifnot(
+  length(r07_universe) == 9065,
+  length(r07_gene_sets) == 40,
+  length(r07_go) == 40,
+  file.exists(file.path(r07_dir, "R07_complete_results.rds"))
+)
+
+cat("R07 complete. Results saved successfully.\n")
+print(basename(list.files(r07_dir)))
+```
+
